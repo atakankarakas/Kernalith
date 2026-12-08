@@ -8,9 +8,12 @@ license.workspace = true
 anyhow.workspace = true
 kernalith-ast = { path = "../kernalith-ast" }
 kernalith-verifier = { path = "../kernalith-verifier" }
+rayon.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+walkdir.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

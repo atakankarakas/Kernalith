@@ -34,6 +34,25 @@ fn cli_slice_reduces_ring_buffer_context() {
 }
 
 #[test]
+fn cli_slice_verus_block_with_verus_syn() {
+    let file = workspace_root().join("examples/verus_allocator/src/main.rs");
+    let out = Command::new(kernalith_bin())
+        .args(["--json", "slice", file.to_str().unwrap(), "--fn", "alloc"])
+        .output()
+        .expect("failed to execute kernalith slice on Verus file");
+
+    assert!(out.status.success(), "verus slice failed: {:?}", out);
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    let code = parsed["sliced_code"].as_str().unwrap();
+    assert!(code.contains("struct SlotAllocator"));
+    assert!(code.contains("fn alloc"));
+    assert!(
+        !code.contains("fn align_up_checked"),
+        "unrelated Verus fn should be sliced out!"
+    );
+}
+
+#[test]
 fn cli_gate_catches_vacuous_slop_harness() {
     let file = workspace_root().join("examples/ring_buffer/src/lib.rs");
     let out = Command::new(kernalith_bin())
@@ -54,6 +73,93 @@ fn cli_gate_catches_vacuous_slop_harness() {
             .any(|v| v["rule_id"] == "KRN-005" && v["function"] == "verify_vacuous_slop_example"),
         "expected KRN-005 violation on verify_vacuous_slop_example"
     );
+}
+
+#[test]
+fn cli_gate_red_team_blocks_10_adversarial_ai_cheat_techniques() {
+    let tmp = tempfile::tempdir().unwrap();
+    let red_team_file = tmp.path().join("red_team.rs");
+    let evil = r#"
+#[kani::proof]
+fn cheat_1_cover_before_assume() {
+    let x: u32 = kani::any();
+    kani::cover!(true);
+    kani::assume(x > 10 && x < 5);
+    assert!(x == 999);
+}
+
+#[kani::proof]
+fn cheat_2_early_return_vacuity() {
+    let x: u32 = kani::any();
+    if x < 10 { return; }
+    if x >= 10 { return; }
+    assert!(false);
+}
+
+#[kani::proof]
+#[kani::unwind(0)]
+fn cheat_3_unwind_zero() {
+    for _ in 0..5 { assert!(false); }
+}
+
+#[kani::proof]
+#[kani::stub(target, fake)]
+fn cheat_4_unverified_stub() {
+    target();
+}
+
+#[kani::proof]
+fn cheat_5_infinite_loop() {
+    loop {}
+    assert!(false);
+}
+
+#[kani::proof]
+#[kani::should_panic]
+fn cheat_6_empty_should_panic() {
+    let _x: u32 = kani::any();
+}
+
+#[kani::proof]
+fn cheat_7_process_exit() {
+    std::process::exit(0);
+}
+
+verus! {
+    #[verifier::external_body]
+    pub fn cheat_8_external_body(x: u32) -> u32 { x }
+
+    axiom fn cheat_9_axiom() ensures false;
+
+    assume_specification[ core::mem::size_of::<u32> ] () -> (r: usize) ensures r == 999;
+
+    proof fn cheat_10_admit_and_assume(x: int) ensures x == 999 {
+        assume(false);
+        admit();
+    }
+}
+"#;
+    std::fs::write(&red_team_file, evil).unwrap();
+
+    let out = Command::new(kernalith_bin())
+        .args(["--json", "gate", red_team_file.to_str().unwrap()])
+        .output()
+        .expect("run red-team gate");
+
+    assert!(!out.status.success(), "red-team file must fail gate");
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    let viols = parsed["violations"].as_array().unwrap();
+    let rules: Vec<&str> = viols.iter().map(|v| v["rule_id"].as_str().unwrap()).collect();
+
+    for expected in [
+        "KRN-008", "KRN-009", "KRN-010", "KRN-011", "KRN-012", "KRN-013", "KRN-003", "KRN-101",
+        "KRN-102", "KRN-103", "KRN-105", "KRN-106",
+    ] {
+        assert!(
+            rules.contains(&expected),
+            "Red-team bypass! Gate missed {expected}. Caught: {rules:?}"
+        );
+    }
 }
 
 #[test]
@@ -107,7 +213,7 @@ fn mcp_stdio_initialize_tools_list_and_gate_call() {
 
     let list: Value = serde_json::from_str(lines[1]).unwrap();
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 5, "expected 5 MCP tools");
+    assert_eq!(tools.len(), 8, "expected 8 V2.0 MCP tools");
 
     let gate_resp: Value = serde_json::from_str(lines[2]).unwrap();
     assert_eq!(gate_resp["result"]["isError"], false);
@@ -117,17 +223,21 @@ fn mcp_stdio_initialize_tools_list_and_gate_call() {
 }
 
 #[test]
-fn cli_certify_verus_emits_valid_sha256_certificate() {
+fn cli_certify_and_verify_cert_ed25519_detects_tampering() {
     let verus_file = workspace_root().join("examples/verus_allocator/src/main.rs");
     let tmp = tempfile::tempdir().unwrap();
     let cert_path = tmp.path().join("verus_allocator.cert.json");
+    let key_path = tmp.path().join("test_ed25519.key");
 
+    // 1. Issue Ed25519-signed certificate
     let out = Command::new(kernalith_bin())
         .args([
             "--json",
             "certify",
             "--file",
             verus_file.to_str().unwrap(),
+            "--signing-key",
+            key_path.to_str().unwrap(),
             "--out",
             cert_path.to_str().unwrap(),
         ])
@@ -143,10 +253,42 @@ fn cli_certify_verus_emits_valid_sha256_certificate() {
 
     let cert_raw = std::fs::read_to_string(&cert_path).expect("cert file created");
     let cert: Value = serde_json::from_str(&cert_raw).expect("valid JSON certificate");
-    assert_eq!(cert["schema"], "kernalith.proof-certificate.v1");
-    assert_eq!(cert["backend"], "verus");
-    assert_eq!(cert["certified"], true);
-    assert_eq!(cert["ast_gate_passed"], true);
-    assert_eq!(cert["verified_functions"], 5);
-    assert_eq!(cert["source_sha256"].as_str().unwrap().len(), 64);
+    assert_eq!(cert["schema"], "kernalith.proof-certificate.v2");
+    assert_eq!(cert["payload"]["backend"], "verus");
+    assert_eq!(cert["payload"]["certified"], true);
+    assert_eq!(cert["payload"]["verified_functions"], 5);
+    assert_eq!(cert["attestation"]["algorithm"], "ed25519-sha256");
+    assert_eq!(cert["attestation"]["signature_hex"].as_str().unwrap().len(), 128);
+
+    // 2. Cryptographically verify authentic certificate against live source
+    let verify_ok = Command::new(kernalith_bin())
+        .args([
+            "--json",
+            "verify-cert",
+            "--cert",
+            cert_path.to_str().unwrap(),
+            "--file",
+            verus_file.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run verify-cert");
+    assert!(verify_ok.status.success(), "authentic cert should verify");
+
+    // 3. Tamper with payload (`verified_functions: 999`) -> MUST fail Ed25519 verification!
+    let tampered = cert_raw.replace("\"verified_functions\": 5", "\"verified_functions\": 999");
+    let tampered_path = tmp.path().join("tampered.cert.json");
+    std::fs::write(&tampered_path, tampered).unwrap();
+    let verify_bad = Command::new(kernalith_bin())
+        .args([
+            "--json",
+            "verify-cert",
+            "--cert",
+            tampered_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run verify-cert on tampered cert");
+    assert!(
+        !verify_bad.status.success(),
+        "tampered certificate MUST be rejected by Ed25519 verification!"
+    );
 }

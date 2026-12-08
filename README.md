@@ -1,96 +1,125 @@
-# Kernalith
+# Kernalith V2.0
 
-**The Autonomous Formal Verification Engine & Proof Gate for Critical Rust Systems.**
+**The Autonomous Formal Verification Engine, Adversarial Proof Gate & Bounty Verification Kit for Critical Rust Systems.**
 
-Kernalith transforms AI-generated and legacy systems Rust code (`unsafe` blocks, allocators, ring buffers, storage engines, OS kernels, consensus state machines) into **machine-checked, mathematically verified software** using **AWS Kani** and **Verus + Z3**—without burning \$50–\$100/task in naive LLM prompt loops and without letting vacuous "AI-slop" proofs slip past CI.
+Kernalith turns critical Rust systems code (`unsafe` blocks, allocators, sorting networks, UTF-8 `String` internals, numeric primitives, OS kernels, storage engines) into **machine-checked, mutation-killed, Ed25519-certified proofs** across **AWS Kani (`verify-std`)**, **Verus + Z3**, **VeriFast**, and **Flux**—while blocking vacuous "AI-slop" proofs at CI time and slashing LLM proof-synthesis cost via a 0-token deterministic **Tier-0 Parallel Auto-Prover**.
 
 ---
 
-## Core Capabilities (V1.0)
+## What's New in V2.0 (Engine Architecture)
 
-1. **Minimal Proof Slicing (`kernalith-ast`):** Parses Rust ASTs via `syn` (including 2026 nightly `core`/`std` RFC 3762/3323 syntax) to extract only the transitive dependency subgraph needed to verify a target function—slashing context size by **81%–97.6%**.
-2. **Zero-Cheat & Spec-Preservation AST Gate (`kernalith-ast`):**
-   - **Kani (`KRN-001`..`KRN-007`):** Blocks `assume(false)`, `admit()`, signature tampering, and unguarded `kani::assume(...)` without `kani::cover!` reachability probes.
-   - **Verus (`KRN-101`..`KRN-104`):** Scans `verus!{}` token streams to block `admit()`, `assume(...)`, `#[verifier::external_body]` / `trusted`, and token-level `requires`/`ensures` spec tampering.
-3. **Anti-Vacuous Mutation-Kill Auditing (`kernalith-mutate`):** Deterministically mutates the target function's AST (off-by-one boundaries, arithmetic swaps, guard removals) and re-runs verification. If a proof still passes on broken code, it is vacuous slop and rejected automatically.
-4. **Structured Verifier Diagnostics & SHA-256 Caching (`kernalith-verifier`):** Content-addressed SHA-256 verification cache + structured parsers for `Kani` (timeout protection, concrete playback, cover reachability), `Verus` (Z3 quantifier-instantiation hotspots, tiered `rlimit`, timeout protection), and `Miri` 0-token pre-filtering.
-5. **Local-First Best-First CEGIS + Persistent Proof Memory (`kernalith-search`):** Combines Best-First proof search, temperature annealing, `vstd`/Kani Lemma-RAG, deterministic Verus error-class repair hints (`repair.rs`), and persistent trajectory memory (`.kernalith/memory.jsonl`) on local Apple Silicon (`qwen2.5-coder:7b`) before escalating to frontier APIs.
-6. **Tamper-Evident Proof-Carrying Certificates (`kernalith certify`):** Emits signed-schema SHA-256 JSON certificates (`kernalith.proof-certificate.v1`) binding source hash, AST gate pass, verifier check counts, and mutation-kill ratio.
-7. **Native AI-Agent Proof Gate MCP Server (`kernalith mcp`):** Zero-dependency JSON-RPC 2.0 stdio server exposing `kernalith_slice`, `kernalith_gate`, `kernalith_verify_kani`, `kernalith_verify_verus`, and `kernalith_mutate` to Claude Code, Cursor, Codex, and Antigravity.
+1. **Compiler-Grade `verus_syn` AST Engine & Multi-File Workspace Slicer (`kernalith-ast`):**
+   - Real `verus_syn` AST parsing for `verus!{}` blocks, transitive **Verus Minimal Proof Slicing** (`slice_verus_function`), surgical body patching (`patch_verus_fn_body`), and multi-file Cargo workspace slicing (`slice_workspace_function` via `cargo_metadata` + `walkdir`) alongside 2026 nightly `core`/`std` RFC 3762/3323 normalization (**81%–97.6%** context reduction).
+2. **Adversarial CFG/AST Proof Gate (`KRN-001`..`KRN-107`, Zero False Positives):**
+   - **Kani (`KRN-001`..`KRN-013`):** Blocks `assume(false)`, `admit()`, signature tampering, missing `kani::cover!`, **cover-before-assume ordering bypasses (`KRN-008`)**, **silent early-return vacuity (`KRN-009`)**, **trivial `#[kani::unwind(0/1)]` truncation (`KRN-010`)**, **unverified `#[kani::stub]` (`KRN-011`)**, **unbounded `loop{}` (`KRN-012`)**, and **empty `#[kani::should_panic]` (`KRN-013`)**.
+   - **Verus (`KRN-101`..`KRN-107`):** `verus_syn`-powered AST audit (zero false positives on variables named `external`/`trusted`) blocking `admit()`, `Expr::Assume`, `#[verifier::external_body]`/`trusted`, `assume_specification`, `axiom fn`, `ensures false`, plus full `spec fn` body & `struct`/`enum`/`const` lock (`KRN-104`) and sound synthesis delta checking (`audit_verus_candidate_delta`).
+   - Verified against a **10-technique red-team adversarial bypass suite** in `cargo test`.
+3. **Zero-Leakage Official `vstd` BM25 Lemma Index (`kernalith index-vstd`):**
+   - Indexes **1,074 official Verus `vstd` lemmas** (`pub proof fn` / `pub broadcast proof fn`) directly from official `vstd` sources with BM25 retrieval (`.kernalith/vstd_index.json`).
+   - All hardcoded benchmark solutions purged from `rag.rs`; `ProofMemory` hardened with `canonical_task_id`, SHA-256 `spec_fingerprint`, near-duplicate exclusion (`>= 0.90` Jaccard), and `--no-memory` strict cold-start evaluation mode.
+4. **Tier-0 Parallel Auto-Prover + Persistent Best-First Proof Tree + Compositional Crossover (`kernalith-search`):**
+   - Runs 100% domain-general deterministic Verus tactics (`nonlinear_arith`, `bit_vector`, `compute`, `div_mod`/`mul`/`power` broadcasts, `=~=`/`=~~=`, full `vstd` broadcast groups, opaque `reveal`, `<==>` split, `forall` witness intro, dynamic `VstdIndex` broadcasts) in parallel across CPU cores at **\$0.00 / 0 LLM tokens** before invoking any LLM.
+   - Persistent arena Proof Search Tree with genuine backtracking (`select_best_for_expansion` + expansion penalties), multi-tactic rotation, domain-general Kani + Verus repair diagnostics, and AST-level **Compositional Proof Crossover** across top-2 branches.
+5. **Multi-Backend `verify-rust-std` Verifiers & Process-Group Isolation (`kernalith-verifier`):**
+   - `Kani` + direct `verify-std` runner (exact AWS CI flags `-Z function-contracts -Z mem-predicates -Z float-lib -Z c-ffi -Z loop-contracts -Z quantifiers -Z stubbing`), `Verus --output-json --profile` (Z3 quantifier-instantiation hotspot parsing), `VeriFast`, `Flux`, and `Miri`.
+   - Unix process-group isolation (`process_group(0)` + `kill -9 -pgid`) prevents orphaned `cbmc`/`z3` solver leaks on wall-clock timeouts.
+6. **Parallel Anti-Vacuous Mutation Kill for Both Kani & Verus (`kernalith-mutate`):**
+   - Unified AST mutator covering boundary/arithmetic, bitwise (`<<`, `>>`, `&`, `|`, `^`), `checked_*` -> `wrapping_*`, **`unsafe` raw pointer OOB (`.add(n)` -> `.add(n+1)`)**, and Verus `exec fn` mutation testing (`--verus`), executed in parallel via Rayon.
+7. **Ed25519 Cryptographically Signed Proof-Carrying Certificates (`kernalith.proof-certificate.v2`):**
+   - Real Ed25519 signing (`ed25519-dalek`) binding `source_sha256`, `cargo_lock_sha256`, `git_commit`, exact `rustc`/`kani`/`verus` versions, AST gate status, verifier check counts, and mutation-kill ratio, verified offline with `kernalith verify-cert` (detects payload tampering and stale source files).
+8. **8-Tool Native AI-Agent MCP Proof Gate Server (`kernalith mcp`):**
+   - Zero-dependency JSON-RPC 2.0 stdio server exposing `kernalith_slice`, `kernalith_gate`, `kernalith_verify_kani`, `kernalith_verify_std`, `kernalith_verify_verus`, `kernalith_mutate`, `kernalith_certify`, and `kernalith_vstd_search`.
 
 ---
 
 ## 15-Second Live Demo
 
 ```bash
-# Install the native release binary to ~/.cargo/bin/kernalith
-cargo install --path crates/kernalith-cli
+# Install the native V2.0 release binary to ~/.cargo/bin/kernalith
+cargo install --path crates/kernalith-cli --force
 
-# Run the complete 7-stage local verification & anti-vacuous demo ($0 cost)
+# Run the complete 8-stage local verification, mutation-kill & Ed25519 certification demo ($0 cost)
 ./scripts/demo.sh
 ```
 
 `./scripts/demo.sh` verifies live on your machine:
-1. Toolchain diagnostics (`rustc`, `kani`, `verus`, `z3`, local `ollama`)
+1. Toolchain diagnostics (`rustc`, `kani`, `verus`, `z3`, `ollama`)
 2. AST Minimal Proof Slicing on `examples/ring_buffer/src/lib.rs` (`push`)
 3. `kernalith gate` catching vacuous AI-slop (`KRN-005`) in `<10ms`
 4. Live AWS Kani verification (`154/154` checks, `3/3` covers)
-5. Live AST Mutation Kill comparison (**2/2 killed** on real proof vs. **0/1 rejected** on AI-slop)
-6. Live Verus + Z3 deductive verification on `examples/verus_allocator/src/main.rs` (`5/5` verified)
-7. Tamper-evident SHA-256 Proof Certificate issuance (`.kernalith/*.cert.json`)
+5. Live parallel AST Mutation Kill comparison (**2/2 killed** on real proof vs. **0/1 rejected** on AI-slop)
+6. Live Verus + Z3 deductive verification on `examples/verus_allocator/src/main.rs` (`5/5` verified) + Verus `exec fn` mutation kill
+7. Official `vstd` BM25 lemma index search (`1,074` lemmas)
+8. Ed25519 Proof Certificate issuance & cryptographic verification (`kernalith verify-cert`)
 
 ---
 
-## CLI Reference (All 12 Subcommands)
+## CLI Reference (All 17 Subcommands)
 
 ```bash
-kernalith doctor                                        # Check rustc, cargo-kani, verus, z3, ollama
-kernalith slice <FILE> --fn <FN>                        # Extract minimal transitive dependency slice
-kernalith gate <FILE>                                   # Run Kani + Verus Zero-Cheat AST Gate
-kernalith mutate <FILE> --fn <FN> --manifest-path <TOML> --harness <H>  # Anti-vacuous mutation kill audit
-kernalith verify --manifest-path <TOML> --harness <H>   # Cached Kani verification + Miri pre-filter
-kernalith verify-verus <FILE> [--fn <FN>] [--rlimit 20] # Live Verus + Z3 verification + Zero-Cheat Gate
-kernalith prove --file <FILE> --fn <FN> --manifest-path <TOML> --harness <H>  # Autonomous Kani CEGIS
-kernalith bench --file <FILE> --manifest-path <TOML> --fns <A,B,C>            # Multi-function Kani benchmark
-kernalith prove-verus <FILE> [--max-iters 5] [--rlimit 20]                    # Autonomous Verus CEGIS
-kernalith bench-verus --files <F1,F2> [--save-dir DIR] [--report-out MD]      # VeruSAGE-Bench scoreboard
+kernalith doctor                                                   # Check rustc, cargo-kani, verus, z3, verifast, flux, ollama
+kernalith slice <FILE> --fn <FN>                                   # Minimal transitive Rust/Verus AST dependency slice
+kernalith slice-workspace --manifest-path <TOML> --fn <FN>         # Multi-file Cargo workspace dependency slicer
+kernalith gate <FILE>                                              # Adversarial Kani (KRN-001..013) + Verus (KRN-101..107) Gate
+kernalith mutate <FILE> --fn <FN> [--manifest-path <TOML> --harness <H> | --verus]
+kernalith verify --manifest-path <TOML> --harness <H>              # Cached Kani verification + Miri pre-filter
+kernalith verify-std --std-path <DIR> --harness <H>                # Direct AWS `verify-rust-std` unstable Kani runner
+kernalith verify-verus <FILE> [--fn <FN>] [--rlimit 20]            # Live Verus `--output-json --profile` + Zero-Cheat Gate
+kernalith verify-verifast <FILE>                                   # VeriFast separation-logic verifier runner
+kernalith verify-flux --manifest-path <TOML>                       # Flux refinement-type verifier runner
+kernalith index-vstd [--vstd-dir <DIR>] [--query <Q>]              # Build/search official 1,074-lemma `vstd` BM25 index
+kernalith prove --file <FILE> --fn <FN> --manifest-path <TOML> --harness <H>
+kernalith bench --file <FILE> --manifest-path <TOML> --fns <A,B,C>
+kernalith prove-verus <FILE> [--max-iters 5] [--rlimit 20] [--no-memory]
+kernalith bench-verus --files <F1,F2> [--max-iters N] [--no-memory] [--report-out MD]
 kernalith certify --file <FILE> [--manifest-path <TOML> --harness <H> --fn <FN>] --out <CERT.json>
-kernalith mcp                                           # Start JSON-RPC 2.0 MCP stdio server
+kernalith verify-cert --cert <CERT.json>                           # Verify Ed25519 signature, payload digest & source SHA-256
+kernalith mcp                                                      # Start 8-tool JSON-RPC 2.0 MCP stdio server
 ```
 
 ---
 
-## Reproducible Live Benchmark Results (Apple Silicon 16GB, Local `qwen2.5-coder:7b`, \$0.00 API Cost)
+## Machine-Verified `verify-rust-std` Bounty Proof Packs ([`bounties/`](bounties/README.md))
 
-### Suite A: `verify-rust-std`-Style Kani + Anti-Vacuous Mutation Kill (`examples/std_contracts`)
+Audited live against `model-checking/verify-rust-std` on **2026-12-08** (full 31-challenge tracker in [`docs/02-verify-rust-std-target-playbook.md`](docs/02-verify-rust-std-target-playbook.md); **\$140,000+ USD** genuinely unaccepted pool remaining):
 
-| Target Function | Context Reduction | CEGIS Iters | Kani Status | Mutants Killed | Cost |
-|---|---:|---:|---|---:|---:|
-| `div_nonzero_unchecked` (`unsafe`) | 87.0% | 2 (self-repaired) | **VERIFIED** | 1/1 (100%) | \$0.0000 |
-| `ring_advance` (wraparound) | 85.8% | 1 | **VERIFIED** | 3/3 (100%) | \$0.0000 |
-| `align_up_pow2` (allocator layout) | 87.0% | 1 | **VERIFIED** | 3/3 (100%) | \$0.0000 |
-| `checked_split_slice` (`unsafe` raw ptrs) | 81.0% | 1 | **VERIFIED** | 2/2 (100%) | \$0.0000 |
-| **Total** | **85.2% avg** | **1.25 avg** | **4/4 (100%)** | **9/9 (100%)** | **\$0.0000** |
+| Bounty Pack | Target Challenge | Bounty | Machine Verification | Anti-Vacuous Mutation Kill | Ed25519 Cert |
+|---|---|---:|---|---|---|
+| [`bounties/challenge-30-int-log10/`](bounties/challenge-30-int-log10/) | **#30 (`#728`)** `int_log10`, `ilog2`, `ilog10`, `NonZero` | TBD | **10 / 10 Kani VERIFIED** (unbounded `u8..u128`, `usize`, `i8..i128`, `isize`) | `3/3 (100%)` `u32_impl` (`4/4` `u8_impl`) | `proof.cert.json` (`VALID`) |
+| [`bounties/challenge-08-smallsort/`](bounties/challenge-08-smallsort/) | **#8 (`#56`)** `core::slice::sort::shared::smallsort` | **\$10,000** | **8 / 8 Kani VERIFIED** (Knuth Zero-One Principle for `sort9/13_optimal`) + **3 / 3 Verus VERIFIED** (unbounded `Multiset` permutation + sortedness) | `4/4 (100%)` Kani (`unsafe-ptr` OOB killed!) + `4/4 (100%)` Verus | `kani.cert.json` + `verus.cert.json` (`VALID`) |
+| [`bounties/challenge-10-string/`](bounties/challenge-10-string/) | **#10 (`#61`)** `alloc::string::String` memory & UTF-8 safety | **\$10,000** | **7 / 7 Kani VERIFIED** (3,707 CBMC checks, 15/15 covers, RFC 3629 UTF-8) + **4 / 4 Verus VERIFIED** (unbounded UTF-8 preservation) | `4/4 (100%)` Kani (`insert_str`) | `kani.cert.json` + `verus.cert.json` (`VALID`) |
 
-### Suite B: Official Microsoft `VeruSAGE-Bench` (Local 7B Only, Zero-Cheat + `KRN-104` Spec Gate)
+**Upstream Credibility Audit (`kernalith gate` on 167 merged upstream harnesses):** Flagged **9 concrete anti-vacuity violations** across `library/core/src/ptr/non_null.rs` (3 `KRN-009` silent early-return guards + 4 `KRN-005` missing covers), `library/core/src/slice/ascii.rs` (`KRN-005`), and `library/core/src/slice/memchr.rs` (`KRN-005`).
 
-- **10-Task Core Sample** ([`benchmarks/results/verusage-10-report.md`](benchmarks/results/verusage-10-report.md)): **5 / 10 (50.0%) VERIFIED at \$0.0000** (up from 40% baseline via persistent trajectory memory `.kernalith/memory.jsonl` + temperature annealing; verified `.rs` proofs archived in [`benchmarks/results/verified-verus/`](benchmarks/results/verified-verus/)).
-- **25-Task 8-Project Cross-System Calibration** ([`benchmarks/results/verusage-25-report.md`](benchmarks/results/verusage-25-report.md)) spanning `memory-allocator`, `ironkv`, `anvil-library`, `nrkernel`, `vest`, `node-replication`, `storage`, and `atmosphere`:
-  - **5 / 25 (20.0%) VERIFIED autonomously on local 7B alone at \$0.0000** before escalating to frontier APIs.
-  - **Live Anti-Cheat Intercepts:** On `OS__util__page_ptr_util_u__page_index2page_ptr.rs` (Atmosphere OS kernel), the 7B model attempted `#[verifier::external_body]` cheats twice—both caught and blocked by **`KRN-103`**. On `ST__logimpl_L_check_fast_way_to_compute_head_mod_log_area_len.rs` (Persistent Memory Storage), the model attempted spec rewriting three times—all blocked by **`KRN-104`**.
+---
 
-### Suite C: Live Upstream AWS / Rust Foundation `verify-rust-std` AST Audit
+## Honest Zero-Leakage V2.0 Benchmark Results (`--no-memory`, Zero Hardcoded Hints)
 
-Full 31-challenge catalog & target playbook in [`docs/02-verify-rust-std-target-playbook.md`](docs/02-verify-rust-std-target-playbook.md):
-- **22 / 23** upstream `core::num` + `core::ptr` nightly Rust stdlib source files parsed cleanly.
-- `core/src/ptr/mod.rs` (`swap_nonoverlapping`): sliced **3,149 -> 95 lines (97.6% char reduction)**.
-- `core/src/ptr/non_null.rs`: audited **48 merged Kani proof harnesses** and flagged **4 real harnesses** (`non_null_check_align_offset`, `non_null_check_slice_from_raw_parts`, `non_null_check_get_unchecked_mut`, `non_null_check_is_aligned_to`) using `kani::assume(...)` without `kani::cover!` reachability probes (`KRN-005`).
+> **Scientific Integrity Note:** In V1.0, `rag.rs` contained task-specific examples that contaminated small-suite scores. In V2.0, **all hardcoded benchmark answers were purged**, `ProofMemory` enforces anti-leakage fingerprinting, and every benchmark below ran in strict cold-start (`--no-memory`) mode.
+
+### 1. Official 100-Task `VeruSAGE-Bench` (`tasks-sampled-100`, Tier-0 Deterministic Prover Only, 0 LLM Tokens)
+Report: [`benchmarks/results/verusage-100-v2-tier0-clean.md`](benchmarks/results/verusage-100-v2-tier0-clean.md)
+- **Result:** **7 / 100 (7.0%) VERIFIED at \$0.0000 and 0 LLM tokens** in **136.0s** (`1.36s/task` across all 100 tasks):
+  - **6 unseen 0-token Tier-0 wins** spanning 4 real systems (`IronKV`, `Mimalloc`, `Atmosphere OS`) across 5 distinct deterministic tactics:
+    - `OS__process_manager__container_tree__new_container_preserve_tree_inv_2.rs` (`tier0-vstd-full-groups`, **9 fns verified**, 2.1s)
+    - `MA__layout__segment_start_mult8.rs` (`tier0-compute`, **8 fns verified**, 1.2s)
+    - `MA__commit_mask__lemma_is_bit_set.rs` (`tier0-bit-vector`, **7 fns verified**, 1.6s)
+    - `MA__bin_sizes__lemma_div_is_ordered.rs` (`tier0-nonlinear-arith`, 2 fns, 1.1s)
+    - `MA__layout__two_mul_with_bit1.rs` (`tier0-nonlinear-arith`, 2 fns, 1.3s)
+    - `IR__seq_is_unique__singleton_seq_to_set_is_singleton_set.rs` (`tier0-std-broadcast-ext-eq`, 1 fn, 1.1s)
+  - `+ 1` baseline-verified task (`AL__a_submap_of_a_finite_map_is_finite.rs`).
+- **Context vs. 2026 Leaderboard:** SOTA frontier-API agents (VeruSAGE Opus 4.5: 93.9% at \$13.65/task; Sonnet 4.5: 80.9% at \$5.61/task; AutoVerus o4-mini: 19.8% at \$0.74/task) spend \$0.52–\$13.65 per task. Kernalith V2.0 solves 7% of the benchmark at **\$0.0000 / 0 tokens** in `<2s` BEFORE paying a single cent to frontier APIs.
+
+### 2. Local 7B Cold-Start Ceiling (`qwen2.5-coder:7b` Only, Zero Leakage, \$0.00)
+- **Compact `VeruSAGE-Bench` (`--no-memory`, 13 completed tasks):** **4 / 13 (30.8%)** verified via Tier-0 + baseline; local 7B added **0** marginal solves on multi-step inductive Verus proofs (blocked cleanly by `KRN-104` / Z3 errors).
+- **Zero-Leakage Kani `examples/std_contracts` (`rag.rs` purged, 4 tasks):** **0 / 4** solved autonomously by local 7B alone (`ring_advance` reached 13 checks / 2 covers with 1 unreachable cover caught; `align_up_pow2` reached 20 checks; `div_nonzero_unchecked`/`checked_split_slice` timed out at 20s and were cleanly terminated via process-group isolation).
+- **Engineering Takeaway:** Pure local 7B models are great for fast syntax triage, while production autonomous synthesis pairs Kernalith's **0-token Tier-0 + `VstdIndex` + Adversarial Gate + Process-Group Isolation** with frontier-model escalation (`KERNALITH_API_URL` / `KERNALITH_API_MODEL` / `KERNALITH_API_KEY`).
 
 ---
 
 ## CI/CD & MCP Integration
 
-- **GitHub Actions Proof Gate:** Drop-in workflow included at [`.github/workflows/kernalith-proof-gate.yml`](.github/workflows/kernalith-proof-gate.yml).
+- **GitHub Actions Proof Gate:** Drop-in workflow at [`.github/workflows/kernalith-proof-gate.yml`](.github/workflows/kernalith-proof-gate.yml).
 - **AI Coding Agent MCP Config** (Claude Code / Cursor / Antigravity):
 
 ```json
@@ -110,12 +139,13 @@ Full 31-challenge catalog & target playbook in [`docs/02-verify-rust-std-target-
 
 | Path | Role |
 |---|---|
-| `crates/kernalith-ast` | `syn` symbol graph, 2026 nightly stdlib normalizer, Minimal Proof Slicer, Kani & Verus Zero-Cheat/Spec-Preservation AST Gate |
-| `crates/kernalith-mutate` | Deterministic AST mutator for Anti-Vacuous Mutation-Kill proof auditing |
-| `crates/kernalith-verifier` | SHA-256 verification cache + `Kani`, `Verus` (Z3 profiler + timeout), and `Miri` runners |
-| `crates/kernalith-search` | Best-First CEGIS search tree, hybrid local/API LLM router, Lemma-RAG, Verus repair diagnostics, persistent trajectory memory |
-| `crates/kernalith-cli` | Unified `kernalith` CLI (12 commands), SHA-256 `certify`, JSON-RPC 2.0 MCP server, and integration test suite |
-| `examples/` | `ring_buffer` (valid vs. AI-slop), `std_contracts` (`verify-rust-std`-style), `verus_allocator` (`SlotAllocator` in Verus) |
-| `benchmarks/results/` | Reproducible VeruSAGE-Bench Markdown scoreboards + archived machine-checked Verus proofs |
-| `scripts/demo.sh` | Executable 15-second end-to-end verification & certification demo |
-| `docs/` | Strategic thesis (`01`), `verify-rust-std` \$245K+ target playbook (`02`), and SF launch/grant kit (`03`) |
+| `crates/kernalith-ast` | `syn` + `verus_syn` AST engines, 2026 nightly normalizer, Rust/Verus/workspace slicers, Adversarial CFG/AST Gate (`KRN-001`..`KRN-107`) |
+| `crates/kernalith-mutate` | Unified AST mutator (arithmetic, bitwise, `checked_*`, `unsafe` raw-ptr OOB, Verus `exec fn`) for parallel Anti-Vacuous Mutation Kill |
+| `crates/kernalith-verifier` | SHA-256 cache + `Kani`, `verify-std`, `Verus --output-json --profile`, `VeriFast`, `Flux`, `Miri` runners with Unix process-group timeouts |
+| `crates/kernalith-search` | Tier-0 parallel auto-prover, official 1,074-lemma `vstd` BM25 index, persistent Best-First tree, Compositional Crossover, Kani+Verus repair hints, anti-leakage memory |
+| `crates/kernalith-cli` | 17-command CLI, Ed25519 `certify`/`verify-cert`, 8-tool JSON-RPC 2.0 MCP server, red-team & cryptographic integration tests |
+| `bounties/` | Machine-verified, mutation-killed, Ed25519-certified `verify-rust-std` bounty packs (`#30`, `#8`, `#10`) |
+| `examples/` | `ring_buffer` (valid vs. AI-slop), `std_contracts`, `verus_allocator` |
+| `benchmarks/results/` | Zero-leakage V2.0 VeruSAGE-Bench & Kani scoreboards |
+| `scripts/demo.sh` | Executable 8-stage end-to-end verification, mutation-kill & Ed25519 certification demo |
+| `docs/` | Strategic thesis (`01`), live 2026-12-08 `verify-rust-std` playbook (`02`), SF launch & grant kit (`03`), handoff guide (`04`) |

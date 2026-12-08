@@ -54,6 +54,7 @@ struct ChatMessage<'a> {
 struct ChatRequest<'a> {
     model: &'a str,
     temperature: f32,
+    max_tokens: u32,
     messages: Vec<ChatMessage<'a>>,
 }
 
@@ -153,10 +154,15 @@ impl LlmClient {
             }
         };
 
+        let max_tokens: u32 = std::env::var("KERNALITH_MAX_TOKENS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1200);
         let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
         let req_body = ChatRequest {
             model: &model,
             temperature,
+            max_tokens,
             messages: vec![
                 ChatMessage {
                     role: "system",

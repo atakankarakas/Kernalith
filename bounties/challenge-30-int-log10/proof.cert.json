@@ -1,0 +1,33 @@
+{
+  "schema": "kernalith.proof-certificate.v2",
+  "payload": {
+    "ast_gate_passed": true,
+    "ast_gate_violations": 0,
+    "backend": "kani",
+    "cargo_lock_sha256": "ed6c50eaec5ce5839cf02f855c924cfc6212109c371858c2aef3ce59948d292b",
+    "certified": true,
+    "checks_failed": 0,
+    "checks_total": 20,
+    "covers_satisfied": 3,
+    "file": "bounties/challenge-30-int-log10/src/lib.rs",
+    "file_ast_gate_passed": true,
+    "git_commit": "c52364f28756412de0c1abf4a8c811f41098af17",
+    "harness": "verify::check_u32_impl_exact",
+    "kani_status": "Verified",
+    "kernalith_version": "0.2.0",
+    "mutants_killed": 3,
+    "mutants_total": 3,
+    "source_sha256": "8729f6e3e036b322e1eff924a7c9cc22ef996af09bad7e6ba213dd2dd98050be",
+    "target_fn": "u32_impl",
+    "toolchain": {
+      "kani": "Kani Rust Verifier 0.68.0 (cargo plugin)",
+      "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+    }
+  },
+  "attestation": {
+    "algorithm": "ed25519-sha256",
+    "public_key_hex": "282da6d6a543ed92b0072a4379842336c6647956b84c65e72d6e468f3398633f",
+    "payload_sha256": "3d840b51466f9d823b9450dab81b7fbada8f791968a8a1eeda47bb97c84911d6",
+    "signature_hex": "5d13a460891597ae45b0e97b866bd6a6de8d849ae5b1e51406067504bf11a990562502ea50dc8e4bd6c60448184f6cf25b86d2afbac7731c5502762f3e079b0e"
+  }
+}

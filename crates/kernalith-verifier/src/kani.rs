@@ -70,10 +70,16 @@ pub fn run_kani(manifest_path: &Path, harness: &str, extra_args: &[&str]) -> Res
         .args(extra_args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
 
     let mut child = cmd
         .spawn()
         .context("Failed to execute `cargo kani`. Run `kernalith doctor` to check setup.")?;
+    let pgid = child.id();
 
     let mut stdout_pipe = child.stdout.take().unwrap();
     let mut stderr_pipe = child.stderr.take().unwrap();
@@ -94,6 +100,16 @@ pub fn run_kani(manifest_path: &Path, harness: &str, extra_args: &[&str]) -> Res
             break Some(st);
         }
         if started.elapsed() >= deadline {
+            // Kill the ENTIRE process group (`cargo` -> `cargo-kani` -> `cbmc`) so orphaned solvers
+            // never leak CPU or hold stdout/stderr pipes open!
+            #[cfg(unix)]
+            {
+                let _ = Command::new("kill")
+                    .args(["-9", &format!("-{pgid}")])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
             let _ = child.kill();
             let _ = child.wait();
             break None;
@@ -171,7 +187,7 @@ pub fn parse_kani_output(
                     location,
                 });
             }
-        } else if status == "FAILURE" {
+        } else if status == "FAILURE" || status == "UNDETERMINED" {
             failed_checks += 1;
             failures.push(KaniFailure {
                 check_name,

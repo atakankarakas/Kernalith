@@ -8,209 +8,115 @@ pub struct ProofPattern {
     pub snippet: &'static str,
 }
 
+/// Domain-general Kani proof engineering tactics (zero benchmark-specific answers).
 const BUILTIN_PATTERNS: &[ProofPattern] = &[
     ProofPattern {
-        id: "kani-nonzero-unsafe",
-        tags: &["unsafe", "nonzero", "div", "divisor", "unreachable_unchecked", "u32", "u64"],
-        summary: "Proving unsafe non-zero precondition with bounded CBMC domain + kani::cover! + exact multiplication identity",
+        id: "kani-contract-and-cover",
+        tags: &["unsafe", "requires", "ensures", "contract", "unchecked", "assume", "nonzero"],
+        summary: "General pattern: pair symbolic domain assumptions with post-dominating kani::cover! probes placed AFTER assumptions and function call",
         snippet: r#"#[kani::proof]
-fn verify_div_nonzero_example() {
-    let n: u32 = kani::any();
-    let d: u32 = kani::any();
-    kani::assume(d != 0 && d <= 255 && n <= 4096);
-    kani::cover!(d == 1, "unit divisor reachable");
-    kani::cover!(n == 0, "zero numerator reachable");
-    let q = unsafe { div_nonzero_unchecked(n, d) };
-    assert!(q <= n);
-    assert!(q * d <= n && n - q * d < d);
+fn verify_target_template() {
+    let x: u32 = kani::any();
+    let y: u32 = kani::any();
+    kani::assume(precondition(x, y));
+    let out = target_fn(x, y);
+    // Post-dominating reachability probes (proves assumptions are non-vacuous):
+    kani::cover!(edge_case_a(x, y), "edge case A reachable");
+    kani::cover!(edge_case_b(x, y), "edge case B reachable");
+    assert!(postcondition(x, y, out));
 }"#,
     },
     ProofPattern {
-        id: "kani-ring-wraparound",
-        tags: &["ring", "head", "step", "capacity", "wrap", "index", "advance", "option", "usize"],
-        summary: "Proving bounded wraparound arithmetic for both Some and None branches with cover probes (CBMC-fast)",
+        id: "kani-pointer-generator",
+        tags: &["ptr", "nonnull", "raw", "slice", "from_raw_parts", "copy", "offset", "unsafe"],
+        summary: "General pattern: construct valid symbolic pointer backing using a fixed-size array or PointerGenerator and verify length/content preservation",
         snippet: r#"#[kani::proof]
-fn verify_ring_advance_example() {
-    let cap: usize = kani::any();
-    let head: usize = kani::any();
-    let step: usize = kani::any();
-    kani::assume(cap <= 32 && head <= 40 && step <= 40);
-    kani::cover!(cap == 0, "zero capacity returns None");
-    kani::cover!(cap > 0 && head < cap && step <= cap && head + step >= cap, "wraparound branch");
-    let res = ring_advance(head, step, cap);
-    if cap == 0 || head >= cap || step > cap {
-        assert!(res.is_none());
-    } else {
-        let next = res.unwrap();
-        assert!(next < cap);
-        let expected = if head + step < cap { head + step } else { head + step - cap };
-        assert_eq!(next, expected);
-    }
-}"#,
-    },
-    ProofPattern {
-        id: "kani-align-pow2",
-        tags: &["align", "pow2", "is_power_of_two", "mask", "checked_add", "layout", "addr"],
-        summary: "Proving power-of-two memory alignment using CBMC-fast bitwise divisibility `(v & (align - 1)) == 0`",
-        snippet: r#"#[kani::proof]
-fn verify_align_up_example() {
-    let addr: usize = kani::any();
-    let align: usize = kani::any();
-    kani::cover!(align == 8 && addr == 13, "typical alignment");
-    kani::cover!(!align.is_power_of_two(), "invalid alignment");
-    match align_up_pow2(addr, align) {
-        Some(v) => {
-            assert!(align > 0 && align.is_power_of_two());
-            assert!(v >= addr);
-            assert_eq!(v & (align - 1), 0);
-            assert!(v - addr < align);
-        }
-        None => {
-            assert!(align == 0 || !align.is_power_of_two() || addr.checked_add(align - 1).is_none());
-        }
-    }
-}"#,
-    },
-    ProofPattern {
-        id: "kani-slice-raw-parts",
-        tags: &["slice", "split", "from_raw_parts", "ptr", "unsafe", "mid", "len"],
-        summary: "Proving unsafe slice split with symbolic fixed array backing, length preservation, and element equality",
-        snippet: r#"#[kani::proof]
-fn verify_slice_split_example() {
-    let arr: [u8; 8] = kani::any();
+fn verify_raw_slice_template() {
+    let buf: [u8; 8] = kani::any();
     let len: usize = kani::any();
-    let mid: usize = kani::any();
-    kani::assume(len <= arr.len());
-    let s = &arr[..len];
-    kani::cover!(mid == 0 && len > 0, "split at start");
-    kani::cover!(mid == len && len > 0, "split at end");
-    kani::cover!(mid > len, "out of bounds returns None");
-    match checked_split_slice(s, mid) {
-        Some((l, r)) => {
-            assert!(mid <= len);
-            assert_eq!(l.len(), mid);
-            assert_eq!(r.len(), len - mid);
-            if mid > 0 { assert_eq!(l[0], s[0]); }
-            if mid < len { assert_eq!(r[0], s[mid]); }
-        }
-        None => assert!(mid > len),
+    kani::assume(len <= buf.len());
+    let input = &buf[..len];
+    let res = target_fn(input);
+    kani::cover!(len == 0, "empty input reachable");
+    kani::cover!(len == buf.len(), "full buffer reachable");
+    // Assert structural and boundary invariants on `res`
+}"#,
+    },
+    ProofPattern {
+        id: "kani-bitwise-cbmc-fast",
+        tags: &["align", "pow2", "is_power_of_two", "shift", "ilog", "bit", "mask", "overflow", "checked"],
+        summary: "General pattern: avoid unbounded 64-bit symbolic `%` or `/` in CBMC assertions; express power-of-two/bitwise properties with `&`, `<<`, `>>`, and checked arithmetic",
+        snippet: r#"// In CBMC/Kani, prefer bitwise checks over unbounded symbolic `%` or `/`:
+// - Power-of-two divisibility: `(val & (pow2 - 1)) == 0`
+// - Bounds without overflow: `val.checked_add(delta)` or widened `u128` checks
+// - Cover both `Some(...)` and `None` branches with `kani::cover!` AFTER the call"#,
+    },
+    ProofPattern {
+        id: "kani-std-proof-for-contract",
+        tags: &["proof_for_contract", "invariant", "safety", "stub_verified", "core", "alloc"],
+        summary: "Rust stdlib (`verify-rust-std`) idiom: attach #[safety::requires] / #[safety::ensures] and prove via #[kani::proof_for_contract(...)]",
+        snippet: r#"#[cfg_attr(kani, kani::requires(/* safety precondition */))]
+#[cfg_attr(kani, kani::ensures(|result| /* postcondition */))]
+pub unsafe fn target_std_fn(...) { ... }
+
+#[cfg(kani)]
+mod verify {
+    use super::*;
+    #[kani::proof_for_contract(target_std_fn)]
+    pub fn check_target_std_fn() {
+        // Construct symbolic inputs covering full valid domain
     }
 }"#,
     },
 ];
 
+/// Domain-general Verus proof tactic skeletons (zero benchmark-specific answers).
+/// Concrete lemma retrieval is performed dynamically by `VstdIndex` over official `vstd` sources.
 const VERUS_PATTERNS: &[ProofPattern] = &[
     ProofPattern {
-        id: "verus-set-seq-extensional",
-        tags: &["to_set", "set", "seq", "push", "insert", "union", "contains", "map", "filter", "singleton"],
-        summary: "Proving Set/Seq/Map equality in Verus using extensional equality `=~=` and element membership reasoning",
-        snippet: r#"// In Verus, prove Set/Seq/Map equality via extensional equality `=~=`:
-// Example 1: s.push(x).to_set() =~= s.to_set().insert(x)
-assert forall |a| s.push(x).to_set().contains(a) <==> s.to_set().insert(x).contains(a) by {
-    if a == x {
-        assert(s.push(x)[s.len() as int] == x);
-    } else if s.push(x).contains(a) {
-        let i = choose |i: int| 0 <= i < s.push(x).len() && s.push(x)[i] == a;
-        assert(s[i] == a);
-    } else if s.contains(a) {
-        let i = choose |i: int| 0 <= i < s.len() && s[i] == a;
-        assert(s.push(x)[i] == a);
-    }
-};
-assert(s.push(x).to_set() =~= s.to_set().insert(x));"#,
+        id: "verus-extensional-equality",
+        tags: &["set", "seq", "map", "multiset", "to_set", "union", "insert", "filter", "subrange"],
+        summary: "Tactic: prove collection equality (`Seq`/`Set`/`Map`/`Multiset`) via extensional equality `=~=` and pointwise `assert forall`",
+        snippet: r#"// Tactic: Pointwise extensional equality (`=~=`)
+// 1. For Set<A>: prove `assert forall |a: A| lhs.contains(a) <==> rhs.contains(a) by { ... }; assert(lhs =~= rhs);`
+// 2. For Seq<A>: prove `assert(lhs.len() == rhs.len()); assert forall |i: int| 0 <= i < lhs.len() implies lhs[i] == rhs[i] by { ... }; assert(lhs =~= rhs);`
+// 3. For Map<K,V>: prove `assert(lhs.dom() =~= rhs.dom()); assert forall |k: K| lhs.contains_key(k) implies lhs[k] == rhs[k] by { ... }; assert(lhs =~= rhs);`"#,
     },
     ProofPattern {
-        id: "verus-seq-induction",
-        tags: &["seq", "len", "add", "subrange", "drop_last", "filter", "fold_left", "count", "prefix", "suffix", "<==>"],
-        summary: "Proving Seq equality, prefix/suffix cancellation, and `<==>` biconditionals via `if` guards + `=~=`",
-        snippet: r#"// NOTE: Verus `Seq<A>` supports `+` (concat) and `.subrange(lo, hi)`, NOT `-`!
-// For `<==>` biconditional `ensures s1 == s2 <==> lhs == rhs`:
-// ALWAYS guard the reverse direction with `if lhs == rhs { ... }`!
-if s1 + suffix == s2 + suffix {
-    assert(s1.len() == s2.len());
-    assert forall |i: int| 0 <= i < s1.len() implies s1[i] == s2[i] by {
-        assert((s1 + suffix)[i] == s1[i]);
-        assert((s2 + suffix)[i] == s2[i]);
-    };
-    assert(s1 =~= s2);
-}"#,
+        id: "verus-nonlinear-and-bitvec",
+        tags: &["mul", "div", "mod", "*", "/", "%", "pow", "shift", "<<", ">>", "&", "|", "u64", "usize", "int", "nat"],
+        summary: "Tactic: isolate nonlinear integer arithmetic in `by (nonlinear_arith) requires ...` and bitwise facts in `by (bit_vector) requires ...`",
+        snippet: r#"// Tactic: Isolated SMT solver theories
+// Nonlinear arithmetic:
+assert(/* arithmetic fact */) by (nonlinear_arith)
+    requires /* ONLY the minimal local hypotheses needed */;
+// Bit-vector arithmetic (for fixed-width u8/u16/u32/u64/u128/usize bitwise ops):
+assert(/* bitwise fact */) by (bit_vector)
+    requires /* minimal bounds */;
+// Note: `by (nonlinear_arith)` starts with an EMPTY context except its `requires` clause!"#,
     },
     ProofPattern {
-        id: "verus-nonlinear-arith",
-        tags: &["div", "mul", "mod", "/", "*", "%", "sub", "distribute", "assoc", "int", "nat", "u64", "usize"],
-        summary: "Proving nonlinear integer multiplication/division/modulo in Verus using `assert(...) by (nonlinear_arith)` and `vstd::arithmetic::div_mod`",
-        snippet: r#"// For multiplication / distributivity / associativity:
-assert((a * b) * c == a * (b * c)) by (nonlinear_arith);
-// For integer division like `x / (y * 2) == (x / y) / 2` (with y > 0):
-// Use `assert(...) by (nonlinear_arith) requires y > 0, x >= 0;`
-// Or split `let q = x / y; let r = x % y;` and prove:
-assert(x == q * y + r && 0 <= r < y) by (nonlinear_arith) requires y > 0;
-assert(x / (y * 2) == q / 2) by (nonlinear_arith)
-    requires y > 0, x == q * y + r, 0 <= r < y;"#,
+        id: "verus-structural-induction",
+        tags: &["decreases", "rec", "len", "finite", "fold", "count", "sum", "prefix", "drop_last", "remove"],
+        summary: "Tactic: structural induction on `Seq::drop_last()`, `Set::remove(choose |x| s.contains(x))`, or `nat` with explicit `decreases`",
+        snippet: r#"// Tactic: Structural induction in a proof fn with `decreases`
+// On Seq: base case `if s.len() == 0 { assert(s =~= Seq::empty()); }`
+//         step case `else { let init = s.drop_last(); lemma(init); assert(s =~= init.push(s.last())); }`
+// On finite Set: base case `if s.is_empty() { assert(s =~= Set::empty()); }`
+//         step case `else { let a = s.choose(); lemma(s.remove(a)); assert(s =~= s.remove(a).insert(a)); }`"#,
     },
     ProofPattern {
-        id: "verus-set-map-union-insert",
-        tags: &["map", "insert", "union", "set", "choose", "singleton", "to_set", "add", "addition"],
-        summary: "Proving Set::map / Set::union / singleton Seq::to_set / (s1+s2).to_set() via `assert forall` + `choose` witness + `=~=`",
-        snippet: r#"// 1) Set::map with insert or union (NEVER index Set with s[i]!):
-// For `s.insert(x).map(f) =~= s.map(f).insert(f(x))` or `(s1.union(s2)).map(f) =~= s1.map(f).union(s2.map(f))`:
-assert forall |y: B| lhs.contains(y) <==> rhs.contains(y) by {
-    if lhs.contains(y) {
-        let x: A = choose |x: A| /* source set contains x */ && f(x) == y;
-        assert(rhs.contains(y));
-    }
-    if rhs.contains(y) {
-        // split by case (`y == f(x)` or witness `choose |a: A| s.contains(a) && f(a) == y`)
-    }
-};
-assert(lhs =~= rhs);
-
-// 2) Singleton Seq `s.len() == 1` => `s.to_set() =~= set![s[0]]`:
-// Witness `assert(s.contains(s[0]))` and for any `a` in `s.to_set()`, `let i = choose |i: int| 0 <= i < s.len() && s[i] == a; assert(i == 0);`.
-
-// 3) `(s1 + s2).to_set() =~= s1.to_set().union(s2.to_set())`:
-// For `a` in `(s1 + s2).to_set()`, witness index `i`: if `i < s1.len()` then `s1[i] == a`, else `s2[i - s1.len()] == a`."#,
-    },
-    ProofPattern {
-        id: "verus-seq-count-empty",
-        tags: &["count", "zero", "len", "empty", "trigger", "forall", "filter"],
-        summary: "Proving Seq empty/count properties cleanly with explicit `#[trigger]` or `s =~= Seq::empty()`",
-        snippet: r#"// When `s.len() == 0`, prove `s =~= Seq::empty()`, then `s.count(v)` or `s.filter(p)` reduces immediately:
-assert(s =~= Seq::empty());
-assert forall |v: A| #[trigger] s.count(v) == 0 by {
-    assert(s.len() == 0);
-};"#,
-    },
-    ProofPattern {
-        id: "verus-multiset-empty-count",
-        tags: &["multiset", "count", "len", "zero", "empty", "forall"],
-        summary: "Proving Multiset len/count properties via `Multiset::empty()` and `=~=` extensional equality",
-        snippet: r#"// In Verus `vstd::multiset::Multiset<V>`:
-// `m =~= Multiset::empty()` iff `forall |v| m.count(v) == 0`.
-if forall |v: V| m.count(v) == 0 {
-    assert(m =~= Multiset::empty());
-    assert(m.len() == 0);
-}
-if m.len() == 0 {
-    assert forall |v: V| m.count(v) == 0 by {
-        if m.count(v) > 0 {
-            assert(m.remove(v).len() + 1 == m.len());
-        }
-    };
-}"#,
-    },
-    ProofPattern {
-        id: "verus-map-finite",
-        tags: &["map", "dom", "finite", "submap", "values", "remove", "insert", "injective"],
-        summary: "Proving Map/Set finiteness or domain properties via `lemma_len_subset` / `submap_of` / `=~=`",
-        snippet: r#"// For Map domain / finiteness:
-// `m1.submap_of(m2)` implies `m1.dom().subset_of(m2.dom())`.
-assert(m1.dom().subset_of(m2.dom()));
-vstd::set_lib::lemma_set_subset_finite(&m2.dom(), &m1.dom());"#,
+        id: "verus-quantifier-triggers",
+        tags: &["forall", "exists", "choose", "trigger", "broadcast", "<==>", "==>"],
+        summary: "Tactic: prevent Z3 quantifier blowups with explicit `#[trigger]`, scoped `assert(...) by { ... }`, and `if P { ... }` guards for `<==>`",
+        snippet: r#"// Tactic: Clean quantifier instantiation & biconditionals
+// - Annotate quantifiers explicitly: `assert forall |x: T| #[trigger] pred(x) implies goal(x) by { ... };`
+// - For `<==>` goals `A <==> B`, prove both directions separately with `if A { ... }` and `if B { ... }`
+// - To extract existential witnesses: `let w = choose |w: T| cond(w);`"#,
     },
 ];
 
-/// Zero-cost local keyword/tag retriever over proven Verus `vstd` proof patterns.
+/// Zero-leakage tactic retriever over abstract Verus proof idioms.
 pub fn retrieve_verus_patterns(code: &str, top_k: usize) -> Vec<&'static ProofPattern> {
     let haystack = code.to_lowercase();
     let mut scored: Vec<(usize, &'static ProofPattern)> = VERUS_PATTERNS
@@ -226,9 +132,7 @@ pub fn retrieve_verus_patterns(code: &str, top_k: usize) -> Vec<&'static ProofPa
     scored.into_iter().take(top_k).map(|(_, p)| p).collect()
 }
 
-/// Zero-cost local keyword/tag retriever over proven Kani/Verus proof patterns.
-/// Injects only top-k relevant patterns into the CEGIS prompt so small local models (7B)
-/// synthesize valid, non-vacuous, mutation-killing proofs in 1-2 iterations.
+/// Zero-leakage tactic retriever over abstract Kani proof idioms.
 pub fn retrieve_patterns(code: &str, target_fn: &str, top_k: usize) -> Vec<&'static ProofPattern> {
     let haystack = format!("{} {}", target_fn.to_lowercase(), code.to_lowercase());
     let mut scored: Vec<(usize, &'static ProofPattern)> = BUILTIN_PATTERNS

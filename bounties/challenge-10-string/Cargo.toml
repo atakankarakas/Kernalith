@@ -1,0 +1,11 @@
+[package]
+name = "kernalith-bounty-c10-string"
+version = "0.2.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Kernalith V2.0 machine-checked Kani + Unbounded Verus proof suite for verify-rust-std Challenge 10 ($10,000 alloc::string::String)"
+
+[workspace]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

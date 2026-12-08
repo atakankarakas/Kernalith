@@ -1,0 +1,28 @@
+{
+  "schema": "kernalith.proof-certificate.v2",
+  "payload": {
+    "ast_gate_passed": true,
+    "backend": "verus",
+    "certified": true,
+    "duration_ms": 1123,
+    "errors": 0,
+    "file": "bounties/challenge-10-string/verus/utf8_string_unbounded.rs",
+    "git_commit": "c52364f28756412de0c1abf4a8c811f41098af17",
+    "kernalith_version": "0.2.0",
+    "rlimit": 20,
+    "source_sha256": "00bda2a28e78c28ee0a78804eea505fc2864056f33f9b30f87ea3453ce4760cf",
+    "toolchain": {
+      "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "verus": "Verus",
+      "z3": "Z3 version 5.5.0 - 64 bit"
+    },
+    "verified_functions": 4,
+    "verus_verified": true
+  },
+  "attestation": {
+    "algorithm": "ed25519-sha256",
+    "public_key_hex": "282da6d6a543ed92b0072a4379842336c6647956b84c65e72d6e468f3398633f",
+    "payload_sha256": "924baa41f248384619c6b2c0f6ac5564b51c8c2876bb8a392a4434076920c1a6",
+    "signature_hex": "6748137741d324a0c40df378fb72b7b87627e2c9fb496b31faff706596d9bf48846cac967bab585a0e1bb4355ed23dfba9797ea0166d2220fc840c4a48a3e704"
+  }
+}

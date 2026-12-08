@@ -1,0 +1,11 @@
+[package]
+name = "kernalith-bounty-c08-smallsort"
+version = "0.2.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Kernalith V2.0 machine-checked Kani + Verus verification suite for verify-rust-std Challenge 8 ($10,000 SmallSort: core::slice::sort::shared::smallsort)"
+
+[workspace]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -1,55 +1,60 @@
-# Kernalith V1.0 — Oturum Kapanış & Devam Rehberi (`2026-12-08`)
+# Kernalith V2.0 — Oturum Kapanış & Devam Rehberi (`2026-12-08`)
 
-Bu dosya, yeni bir oturum açıldığında hiçbir bağlam kaybı olmadan kaldığın yerden saniyeler içinde devam edebilmen için mevcut sistem durumunu ve sıradaki adımları özetler.
+Bu dosya, yeni bir oturumda sıfır bağlam kaybıyla doğrudan kaldığın yerden devam etmen için Kernalith V2.0'ın kesin durumunu, doğrulanmış bounty paketlerini ve sıradaki hamleleri özetler.
 
 ---
 
-## 1. Mevcut Durum (Tamamlandı & Doğrulandı)
+## 1. Mevcut Durum (V2.0 — Tamamlandı & Doğrulandı)
 
-- **Proje Dizini:** `/Users/atakankarakas/projects/Kernalith` (`main` dalı, temiz Git geçmişi)
-- **Kurulu Binary:** `/Users/atakankarakas/.cargo/bin/kernalith` (`--release` derlemesi)
-- **Derleme & Test Durumu:**
-  - `cargo clippy --workspace --all-targets -- -D warnings` -> **0 uyarı**
-  - `cargo test --workspace` -> **15 / 15 geçti** (6 `ast`, 4 `CLI/MCP/Certify` entegrasyon, 1 `mutate`, 3 `search`, 1 `verifier`)
-  - `./scripts/demo.sh` -> **7 / 7 aşama sıfır hatayla geçti**
-- **Yerel Önbellek / Bellek (`.kernalith/`, diskte korunuyor):**
-  - `.kernalith/memory.jsonl` — doğrulanmış Verus kanıt hafızası (7,7 KB)
-  - `.kernalith/ring_buffer.cert.json` & `.kernalith/verus_allocator.cert.json` — canlı üretilmiş SHA-256 sertifikaları
+- **Proje Dizini:** `/Users/atakankarakas/projects/Kernalith` (`main` dalı, `v0.2.0`)
+- **Kurulu Release Binary:** `/Users/atakankarakas/.cargo/bin/kernalith` (17 alt komut, 8 MCP aracı)
+- **Motor Yükseltmeleri (V1.0 -> V2.0):**
+  - `verus_syn` gerçek Verus AST motoru + Verus geçişli dilimleyici + çoklu dosya `slice-workspace`
+  - Saldırı-dayanıklı CFG/AST Kapısı (`KRN-001`..`KRN-107`, 10 teknikli red-team testli + sentez delta kapısı `audit_verus_candidate_delta`)
+  - `rag.rs` içindeki tüm sabitlenmiş benchmark cevapları temizlendi; `1.074` resmi `vstd` lemmalı BM25 indeksi (`.kernalith/vstd_index.json`) eklendi
+  - Tier-0 paralel 0-token Verus kanıtlayıcısı + kalıcı Best-First arama ağacı + AST-seviye Compositional Crossover + alan-genel Kani & Verus onarım motoru
+  - `verify-std`, `VeriFast`, `Flux`, `Verus --output-json --profile` arka uçları + yetim `cbmc`/`z3` önleyen Unix process-group (`process_group(0)` + `kill -9 -pgid`) zaman aşımı koruması
+  - Paralel Kani (`unsafe-ptr` OOB dahil) + Verus `exec fn` mutasyon öldürme motoru
+  - Gerçek Ed25519 kriptografik sertifika imzalama (`kernalith.proof-certificate.v2`) & çevrimdışı doğrulama (`kernalith verify-cert`, anahtar: `.kernalith/signing.key`)
 
-## 2. Kurulu Apple Silicon Araç Zinciri (\$0 Maliyet)
+## 2. Doğrulanmış `verify-rust-std` Bounty Kanıt Paketleri (`bounties/`)
 
-| Araç | Sürüm / Konum |
-|---|---|
-| `rustc` / `cargo` | `1.100.1` (`~/.cargo/bin`) |
-| **AWS Kani** | `0.68.0` (`cargo-kani` + CBMC) |
-| **Verus** | `0.2026.12.06.d8ac11a` (`~/.local/verus`, symlink: `~/.cargo/bin/verus`) |
-| **Z3** | `5.5.0` (`/opt/homebrew/bin/z3`) |
-| **Ollama (MLX)** | `0.40.21` (`/opt/homebrew/bin/ollama`) + `qwen2.5-coder:7b` (4,7 GB yerel model) |
+Toplam **32 / 32 kanıt doğrulandı (25 Kani + 7 Verus sınırsız), %100 mutasyon öldürme, 5 / 5 Ed25519 sertifikası `VALID`**:
 
-> **Yeni oturumda yerel AI kanıt sentezi (`prove` / `prove-verus` / `bench-verus`) çalıştırmadan önce Ollama servisi kapalıysa başlat:**
-> ```bash
-> export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
-> OLLAMA_FLASH_ATTENTION="1" ollama serve
-> ```
+1. **`bounties/challenge-30-int-log10/` (Challenge 30 `#728`, `int_log10`/`ilog2`/`ilog10`):** 10/10 sınırsız Kani harness, 3/3 (%100) `u32_impl` mutasyon öldürme, `proof.cert.json` `VALID`.
+2. **`bounties/challenge-08-smallsort/` (Challenge 8 `#56`, \$10.000 `SmallSort`):** 8/8 Kani harness (Knuth 0-1 Prensibi ile `sort9_optimal` & `sort13_optimal` tam polimorfik kanıt), 4/4 (%100) Kani `unsafe-ptr` OOB mutasyon öldürme + 3/3 sınırsız Verus `Multiset` kanıtı (4/4 Verus mutasyon öldürme), `kani.cert.json` + `verus.cert.json` `VALID`.
+3. **`bounties/challenge-10-string/` (Challenge 10 `#61`, \$10.000 `String`):** 7/7 Kani harness (3.707 CBMC kontrolü, 15/15 `kani::cover!`), 4/4 (%100) `insert_str` mutasyon öldürme + 4/4 sınırsız Verus UTF-8 kanıtı, `kani.cert.json` + `verus.cert.json` `VALID`.
 
-## 3. Hızlı Kontrol Komutları
+## 3. Dürüst Sıfır-Sızıntılı Benchmark Sonuçları (`--no-memory`)
+
+- **100 Görevlik Resmi `VeruSAGE-Bench` (`tasks-sampled-100`, yalnızca Tier-0, 0 LLM token):** **7 / 100 (%7,0)** doğrulandı (`$0.0000`, `136,0s` — 6 yeni 0-token çözüm, Atmosphere OS 9 fonksiyonlu container-tree değişmezi dahil). Rapor: `benchmarks/results/verusage-100-v2-tier0-clean.md`.
+- **Yerel 7B Sınır Testi (`qwen2.5-coder:7b`):** Sızıntılar temizlendiğinde tek başına 7B modelin çok-adımlı tümevarımlı Verus ve karmaşık Kani sentezinde ek kazanım üretmediği (0/4 Kani, 0 ek Verus) ampirik olarak doğrulandı; üretim sentezi için `KERNALITH_API_URL` / `KERNALITH_API_MODEL` / `KERNALITH_API_KEY` ile frontier API eskalasyonu kullanılmalıdır.
+
+## 4. Hızlı Kontrol Komutları (Sıfır Ollama, Hafif)
 
 ```bash
 cd /Users/atakankarakas/projects/Kernalith
 
-# 15 saniyelik canlı 7 aşamalı demo (Kani, Mutasyon, Verus, SHA-256 Sertifika)
+# 1. Tüm 5 Ed25519 bounty sertifikasını anında doğrula (<1s)
+for c in \
+  bounties/challenge-30-int-log10/proof.cert.json \
+  bounties/challenge-08-smallsort/kani.cert.json \
+  bounties/challenge-08-smallsort/verus.cert.json \
+  bounties/challenge-10-string/kani.cert.json \
+  bounties/challenge-10-string/verus.cert.json; do
+  kernalith verify-cert --cert "$c"
+done
+
+# 2. 8 aşamalı canlı demo (~15s, $0 maliyet)
 ./scripts/demo.sh
 
-# Tüm birim + CLI + MCP + Certify entegrasyon testleri
-cargo test --workspace
-
-# MCP Proof Gate sunucusunu test et
-kernalith mcp
+# 3. Tüm workspace testleri ve clippy
+cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 ```
 
-## 4. Bir Sonraki Oturum İçin Sıradaki Hamleler (Öncelik Sırasıyla)
+## 5. Sıradaki 4 Dış Aksiyon (Senin Onayınla GitHub'a Çıkış)
 
-1. **GitHub Yayını:** GitHub'da `Kernalith` public reposunu açıp `git remote add origin ... && git push -u origin main` ile V1.0'ı yayınla.
-2. **İlk Resmi PR (`verify-rust-std`):** [docs/02-verify-rust-std-target-playbook.md](02-verify-rust-std-target-playbook.md) içindeki **Challenge 30 (`int_log10` / `ilog2`)** veya **Challenge 13 (`CStr`, \$10.000 ödül)** hedefine ilk gerçek kanıt PR'ını hazırla (ek hızlı güven PR'ı: `core::ptr::NonNull` içindeki `KRN-005` tespitli 4 harness'a `kani::cover!` eklenmesi).
-3. **Show HN + PR-First Dağıtım:** [docs/03-sf-launch-and-grant-kit.md](03-sf-launch-and-grant-kit.md) içindeki Show HN şablonu + 4 cümlelik PR-First mesajıyla ilk 5 Rust kritik altyapı reposuna (`redb`, `rkyv`, `alloy`, `crossbeam`, `ring`) canlı kanıt PR'ı aç.
-4. **Hibe & SF Başvuruları:** Kendi doğal İngilizcenle (LLM cilası olmadan!) Emergent Ventures başvurusunu gönder; ilk birleştirilmiş PR'ların ardından Thiel Fellowship ve YC başvurularına `./scripts/demo.sh` ekran kaydıyla gir.
+1. **Kernalith V2.0'ı GitHub'da Yayınla:** Public repo açıp `git push -u origin main`.
+2. **PR 0 (Sıfır Riskli Güven PR'ı):** `model-checking/verify-rust-std` fork'unda `kernalith gate`'in yakaladığı 9 upstream ihlale (`core/ptr/non_null.rs`, `core/slice/ascii.rs`, `core/slice/memchr.rs`) `kani::cover!` ekle.
+3. **PR 1 -> PR 2 -> PR 3 (Bounty PR'ları):** Sırasıyla **Challenge 30 (`#728`)**, **Challenge 8 (`#56`, \$10.000)** ve **Challenge 10 (`#61`, \$10.000)** paketlerini fork'a port edip `kernalith verify-std` ile doğrulayarak PR aç.
+4. **Show HN + Hibeler:** `docs/03-sf-launch-and-grant-kit.md` kılavuzuyla Show HN çıkışı + el yazısı Emergent Ventures + Thiel Fellowship / YC başvuruları.

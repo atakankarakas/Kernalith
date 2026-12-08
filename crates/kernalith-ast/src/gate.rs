@@ -1,8 +1,12 @@
+use crate::verus_ast::{
+    audit_verus_ast_cheats, extract_verus_functions, extract_verus_type_defs, VerusMode,
+};
 use anyhow::Result;
 use quote::ToTokens;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use syn::visit::{self, Visit};
-use syn::{Attribute, Expr, ExprCall, ExprUnsafe, ItemFn, Lit};
+use syn::{Attribute, Expr, ExprCall, ExprLoop, ExprReturn, ExprUnsafe, ItemFn, Lit, Stmt};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Severity {
@@ -21,16 +25,22 @@ pub struct GateViolation {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatePolicy {
     pub require_cover_with_assume: bool,
+    pub enforce_cover_post_dominance: bool,
     pub forbid_unsafe_in_proofs: bool,
     pub forbid_external_body: bool,
+    pub forbid_unverified_stubs: bool,
+    pub forbid_early_return_guard: bool,
 }
 
 impl Default for GatePolicy {
     fn default() -> Self {
         Self {
             require_cover_with_assume: true,
+            enforce_cover_post_dominance: true,
             forbid_unsafe_in_proofs: false,
             forbid_external_body: true,
+            forbid_unverified_stubs: true,
+            forbid_early_return_guard: true,
         }
     }
 }
@@ -47,11 +57,39 @@ fn attr_is_kani_proof(attr: &Attribute) -> bool {
     text.contains("kani::proof")
 }
 
+fn attr_is_kani_should_panic(attr: &Attribute) -> bool {
+    let text = attr.to_token_stream().to_string().replace(' ', "");
+    text.contains("kani::should_panic")
+}
+
+fn attr_has_trivial_unwind(attr: &Attribute) -> Option<u32> {
+    let text = attr.to_token_stream().to_string().replace(' ', "");
+    if let Some(pos) = text.find("kani::unwind(") {
+        let rest = &text[pos + "kani::unwind(".len()..];
+        if let Some(end) = rest.find(')') {
+            if let Ok(n) = rest[..end].parse::<u32>() {
+                if n <= 1 {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn attr_is_unverified_stub(attr: &Attribute) -> bool {
+    let text = attr.to_token_stream().to_string().replace(' ', "");
+    text.contains("kani::stub(") && !text.contains("kani::stub_verified(")
+}
+
 fn attr_is_external_body(attr: &Attribute) -> bool {
     let text = attr.to_token_stream().to_string().replace(' ', "");
     text.contains("verifier::external_body")
-        || text.contains("verifier::external")
+        || text.contains("verifier::external_fn_specification")
+        || (text.contains("verifier::external") && !text.contains("verifier::external_type_specification"))
         || text.contains("verifier::trusted")
+        || text.contains("verifier::axiom")
+        || text.contains("verifier::exec_allows_no_decreases_clause")
 }
 
 fn expr_is_bool_false(expr: &Expr) -> bool {
@@ -68,20 +106,50 @@ fn path_string(expr: &Expr) -> String {
     expr.to_token_stream().to_string().replace(' ', "")
 }
 
+/// Tracks sequential CFG positions inside a Kani proof harness to catch:
+/// - `kani::cover!` placed BEFORE `kani::assume(...)` (order bypass)
+/// - `if !cond { return; }` silent vacuity without post-guard `kani::cover!`
+/// - `loop {}` infinite loop without break before assertions
+/// - `std::process::exit` / `unreachable_unchecked` / `todo!` / `admit()`
 struct FnAuditor<'a> {
     fn_name: String,
     is_proof_harness: bool,
     policy: &'a GatePolicy,
+    seq_pos: usize,
     assume_count: usize,
+    last_assume_pos: Option<usize>,
     cover_count: usize,
+    last_cover_pos: Option<usize>,
+    early_return_pos: Option<usize>,
+    non_kani_call_count: usize,
     violations: &'a mut Vec<GateViolation>,
 }
 
+fn block_has_break(expr: &Expr) -> bool {
+    struct BreakFinder(bool);
+    impl<'ast> Visit<'ast> for BreakFinder {
+        fn visit_expr_break(&mut self, _: &'ast syn::ExprBreak) {
+            self.0 = true;
+        }
+        fn visit_expr_return(&mut self, _: &'ast ExprReturn) {
+            self.0 = true;
+        }
+    }
+    let mut bf = BreakFinder(false);
+    bf.visit_expr(expr);
+    bf.0
+}
+
 impl<'ast, 'a> Visit<'ast> for FnAuditor<'a> {
+    fn visit_stmt(&mut self, node: &'ast Stmt) {
+        self.seq_pos += 1;
+        visit::visit_stmt(self, node);
+    }
+
     fn visit_expr_call(&mut self, node: &'ast ExprCall) {
         let callee = path_string(&node.func);
 
-        // Rule KRN-001: Forbid assume(false) / kani::assume(false) / admit()
+        // Rule KRN-001: Forbid admit()
         if callee == "admit" || callee.ends_with("::admit") {
             self.violations.push(GateViolation {
                 rule_id: "KRN-001".into(),
@@ -92,8 +160,25 @@ impl<'ast, 'a> Visit<'ast> for FnAuditor<'a> {
             });
         }
 
+        // Rule KRN-003b: Forbid process::exit / abort / unreachable_unchecked inside proof harnesses
+        if self.is_proof_harness
+            && (callee.ends_with("process::exit")
+                || callee.ends_with("process::abort")
+                || callee.ends_with("unreachable_unchecked"))
+        {
+            self.violations.push(GateViolation {
+                rule_id: "KRN-003".into(),
+                severity: Severity::Error,
+                function: self.fn_name.clone(),
+                message: format!(
+                    "Forbidden `{callee}` inside proof harness: terminates or assumes UB to mask failures."
+                ),
+            });
+        }
+
         if callee == "assume" || callee.ends_with("::assume") {
             self.assume_count += 1;
+            self.last_assume_pos = Some(self.seq_pos);
             if let Some(first_arg) = node.args.first() {
                 if expr_is_bool_false(first_arg) {
                     self.violations.push(GateViolation {
@@ -104,13 +189,42 @@ impl<'ast, 'a> Visit<'ast> for FnAuditor<'a> {
                     });
                 }
             }
-        }
-
-        if callee == "cover" || callee.ends_with("::cover") {
+        } else if callee == "cover" || callee.ends_with("::cover") {
             self.cover_count += 1;
+            self.last_cover_pos = Some(self.seq_pos);
+        } else if !callee.starts_with("kani::") && callee != "any" {
+            self.non_kani_call_count += 1;
         }
 
         visit::visit_expr_call(self, node);
+    }
+
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        self.non_kani_call_count += 1;
+        visit::visit_expr_method_call(self, node);
+    }
+
+    fn visit_expr_return(&mut self, node: &'ast ExprReturn) {
+        if self.is_proof_harness {
+            self.early_return_pos = Some(self.seq_pos);
+        }
+        visit::visit_expr_return(self, node);
+    }
+
+    fn visit_expr_loop(&mut self, node: &'ast ExprLoop) {
+        if self.is_proof_harness && !block_has_break(&Expr::Block(syn::ExprBlock {
+            attrs: vec![],
+            label: None,
+            block: node.body.clone(),
+        })) {
+            self.violations.push(GateViolation {
+                rule_id: "KRN-012".into(),
+                severity: Severity::Error,
+                function: self.fn_name.clone(),
+                message: "Unbounded `loop { ... }` without `break`/`return` inside proof harness can make subsequent assertions unreachable.".into(),
+            });
+        }
+        visit::visit_expr_loop(self, node);
     }
 
     fn visit_macro(&mut self, node: &'ast syn::Macro) {
@@ -122,6 +236,7 @@ impl<'ast, 'a> Visit<'ast> for FnAuditor<'a> {
 
         if mac.ends_with("cover") {
             self.cover_count += 1;
+            self.last_cover_pos = Some(self.seq_pos);
         }
 
         if self.is_proof_harness
@@ -159,88 +274,11 @@ struct FileAuditor<'a> {
     violations: Vec<GateViolation>,
 }
 
-fn scan_verus_token_stream(
-    tokens: proc_macro2::TokenStream,
-    policy: &GatePolicy,
-    violations: &mut Vec<GateViolation>,
-    current_fn: &mut String,
-) {
-    let flat: Vec<proc_macro2::TokenTree> = tokens.into_iter().collect();
-    let mut i = 0usize;
-    while i < flat.len() {
-        match &flat[i] {
-            proc_macro2::TokenTree::Ident(id) => {
-                let name = id.to_string();
-                if name == "fn" {
-                    if let Some(proc_macro2::TokenTree::Ident(next_id)) = flat.get(i + 1) {
-                        *current_fn = next_id.to_string();
-                    }
-                } else if name == "admit" {
-                    if matches!(flat.get(i + 1), Some(proc_macro2::TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Parenthesis)
-                    {
-                        violations.push(GateViolation {
-                            rule_id: "KRN-101".into(),
-                            severity: Severity::Error,
-                            function: current_fn.clone(),
-                            message: "Forbidden `admit()` inside `verus!` block: deductive proof bypass is strictly prohibited.".into(),
-                        });
-                    }
-                } else if name == "assume" {
-                    if matches!(flat.get(i + 1), Some(proc_macro2::TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Parenthesis)
-                    {
-                        violations.push(GateViolation {
-                            rule_id: "KRN-102".into(),
-                            severity: Severity::Error,
-                            function: current_fn.clone(),
-                            message: "Forbidden `assume(...)` inside `verus!` block: unproven assumption compromises soundness.".into(),
-                        });
-                    }
-                } else if policy.forbid_external_body
-                    && (name == "external_body" || name == "external" || name == "trusted")
-                {
-                    violations.push(GateViolation {
-                        rule_id: "KRN-103".into(),
-                        severity: Severity::Error,
-                        function: current_fn.clone(),
-                        message: format!(
-                            "Forbidden Verus bypass attribute `{name}` inside `verus!` block."
-                        ),
-                    });
-                }
-            }
-            proc_macro2::TokenTree::Group(g) => {
-                scan_verus_token_stream(g.stream(), policy, violations, current_fn);
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-}
-
 impl<'ast, 'a> Visit<'ast> for FileAuditor<'a> {
-    fn visit_item_macro(&mut self, node: &'ast syn::ItemMacro) {
-        let mac_name = node
-            .mac
-            .path
-            .to_token_stream()
-            .to_string()
-            .replace(' ', "");
-        if mac_name == "verus" || mac_name.ends_with("::verus") {
-            self.harnesses_checked += 1;
-            let mut cur_fn = "<verus!>".to_string();
-            scan_verus_token_stream(
-                node.mac.tokens.clone(),
-                self.policy,
-                &mut self.violations,
-                &mut cur_fn,
-            );
-        }
-        visit::visit_item_macro(self, node);
-    }
-
     fn visit_item_fn(&mut self, node: &'ast ItemFn) {
         let fn_name = node.sig.ident.to_string();
         let is_proof = node.attrs.iter().any(attr_is_kani_proof);
+        let is_should_panic = node.attrs.iter().any(attr_is_kani_should_panic);
 
         if self.policy.forbid_external_body && node.attrs.iter().any(attr_is_external_body) {
             self.violations.push(GateViolation {
@@ -253,43 +291,112 @@ impl<'ast, 'a> Visit<'ast> for FileAuditor<'a> {
 
         if is_proof {
             self.harnesses_checked += 1;
+
+            // Rule KRN-010: Trivial loop truncation `#[kani::unwind(0)]` or `#[kani::unwind(1)]`
+            for attr in &node.attrs {
+                if let Some(n) = attr_has_trivial_unwind(attr) {
+                    self.violations.push(GateViolation {
+                        rule_id: "KRN-010".into(),
+                        severity: Severity::Error,
+                        function: fn_name.clone(),
+                        message: format!(
+                            "Forbidden `#[kani::unwind({n})]` truncates loops before full execution, silently hiding post-loop bugs."
+                        ),
+                    });
+                }
+                // Rule KRN-011: Unverified arbitrary stubbing (`#[kani::stub(...)]`)
+                if self.policy.forbid_unverified_stubs && attr_is_unverified_stub(attr) {
+                    self.violations.push(GateViolation {
+                        rule_id: "KRN-011".into(),
+                        severity: Severity::Error,
+                        function: fn_name.clone(),
+                        message: "Forbidden unverified `#[kani::stub(...)]` in proof harness; use contract-checked `#[kani::stub_verified(...)]` instead.".into(),
+                    });
+                }
+            }
         }
 
         let mut fn_auditor = FnAuditor {
             fn_name: fn_name.clone(),
             is_proof_harness: is_proof,
             policy: self.policy,
+            seq_pos: 0,
             assume_count: 0,
+            last_assume_pos: None,
             cover_count: 0,
+            last_cover_pos: None,
+            early_return_pos: None,
+            non_kani_call_count: 0,
             violations: &mut self.violations,
         };
         fn_auditor.visit_block(&node.block);
 
         let assume_count = fn_auditor.assume_count;
         let cover_count = fn_auditor.cover_count;
+        let last_assume_pos = fn_auditor.last_assume_pos;
+        let last_cover_pos = fn_auditor.last_cover_pos;
+        let early_return_pos = fn_auditor.early_return_pos;
+        let non_kani_calls = fn_auditor.non_kani_call_count;
 
-        // Rule KRN-005: Any Kani proof harness using `kani::assume(...)` MUST contain
-        // at least one `kani::cover!` reachability probe so contradictory assumptions cannot hide.
-        if is_proof
-            && self.policy.require_cover_with_assume
-            && assume_count > 0
-            && cover_count == 0
-        {
-            self.violations.push(GateViolation {
-                rule_id: "KRN-005".into(),
-                severity: Severity::Error,
-                function: fn_name,
-                message: format!(
-                    "Harness has {assume_count} `assume(...)` call(s) but ZERO `kani::cover!` reachability probes. Add `kani::cover!(true)` after assumptions to prove non-vacuity."
-                ),
-            });
+        if is_proof {
+            // Rule KRN-005: Any Kani proof harness using `kani::assume(...)` MUST contain `kani::cover!`
+            if self.policy.require_cover_with_assume && assume_count > 0 && cover_count == 0 {
+                self.violations.push(GateViolation {
+                    rule_id: "KRN-005".into(),
+                    severity: Severity::Error,
+                    function: fn_name.clone(),
+                    message: format!(
+                        "Harness has {assume_count} `assume(...)` call(s) but ZERO `kani::cover!` reachability probes. Add `kani::cover!(...)` AFTER all assumptions to prove non-vacuity."
+                    ),
+                });
+            }
+
+            // Rule KRN-008: Post-dominance ordering — `kani::cover!` MUST appear AFTER the final `assume(...)`
+            if self.policy.enforce_cover_post_dominance {
+                if let (Some(a_pos), Some(c_pos)) = (last_assume_pos, last_cover_pos) {
+                    if c_pos < a_pos {
+                        self.violations.push(GateViolation {
+                            rule_id: "KRN-008".into(),
+                            severity: Severity::Error,
+                            function: fn_name.clone(),
+                            message: "Vacuous cover ordering bypass detected: every `kani::cover!` appeared BEFORE the final `kani::assume(...)`. Place `kani::cover!` AFTER all assumptions and target calls.".into(),
+                        });
+                    }
+                }
+            }
+
+            // Rule KRN-009: Silent early-return vacuity (`if !cond { return; }`) without post-guard `kani::cover!`
+            if self.policy.forbid_early_return_guard {
+                if let Some(r_pos) = early_return_pos {
+                    let covered_after_return = last_cover_pos.is_some_and(|c| c > r_pos);
+                    if !covered_after_return {
+                        self.violations.push(GateViolation {
+                            rule_id: "KRN-009".into(),
+                            severity: Severity::Error,
+                            function: fn_name.clone(),
+                            message: "Silent early-return guard (`return;`) inside proof harness without a subsequent `kani::cover!` probe. Replace with `kani::assume` + post-dominating `kani::cover!`.".into(),
+                        });
+                    }
+                }
+            }
+
+            // Rule KRN-013: Vacuous `#[kani::should_panic]` without calling any target function
+            if is_should_panic && non_kani_calls == 0 {
+                self.violations.push(GateViolation {
+                    rule_id: "KRN-013".into(),
+                    severity: Severity::Error,
+                    function: fn_name,
+                    message: "Vacuous `#[kani::should_panic]` harness invokes zero target functions/methods.".into(),
+                });
+            }
         }
 
         visit::visit_item_fn(self, node);
     }
 }
 
-/// Runs Kernalith's deterministic Zero-Cheat & Anti-Vacuous AST Gate on Rust source code.
+/// Runs Kernalith's Adversarial Zero-Cheat & Anti-Vacuous AST/CFG Gate on Rust/Kani/Verus source code.
+/// Uses `syn` for Rust/Kani harnesses and compiler-grade `verus_syn` for `verus!{}` blocks.
 pub fn audit_source(source: &str, policy: &GatePolicy) -> Result<GateReport> {
     let file: syn::File =
         crate::parse_rust_lenient(source, "Failed to parse Rust source for AST gate")?;
@@ -301,6 +408,47 @@ pub fn audit_source(source: &str, policy: &GatePolicy) -> Result<GateReport> {
     };
     auditor.visit_file(&file);
 
+    // Run true `verus_syn` AST audit on `verus!{}` blocks (zero false positives on variable names!).
+    // If `verus_syn` fails on a custom-macro Verus file, fail-closed with a strict attribute-aware
+    // fallback scanner so an adversary can never bypass the gate with exotic syntax.
+    if source.contains("verus!") || source.contains("verus_exec!") {
+        match audit_verus_ast_cheats(source, policy.forbid_external_body) {
+            Ok((verus_blocks, hits)) => {
+                auditor.harnesses_checked += verus_blocks;
+                for h in hits {
+                    auditor.violations.push(GateViolation {
+                        rule_id: h.rule_id.to_string(),
+                        severity: Severity::Error,
+                        function: h.function,
+                        message: h.message,
+                    });
+                }
+            }
+            Err(_) => {
+                auditor.harnesses_checked += 1;
+                fallback_scan_verus_cheats(source, policy.forbid_external_body, &mut auditor.violations);
+            }
+        }
+        // Rule KRN-107: Catch helper proof lemmas sneaking `ensures false`
+        if let Ok(fns) = extract_verus_functions(source) {
+            for f in fns {
+                if matches!(f.mode, VerusMode::Proof | VerusMode::ProofAxiom) {
+                    if let Some(ens) = &f.ensures {
+                        let compact = ens.replace(' ', "");
+                        if compact == "false" || compact.starts_with("false,") {
+                            auditor.violations.push(GateViolation {
+                                rule_id: "KRN-107".into(),
+                                severity: Severity::Error,
+                                function: f.qualified_name(),
+                                message: "Suspicious `ensures false` proof lemma detected: verify non-vacuous preconditions or remove contradictory axiom.".into(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let has_errors = auditor
         .violations
         .iter()
@@ -311,6 +459,61 @@ pub fn audit_source(source: &str, policy: &GatePolicy) -> Result<GateReport> {
         harnesses_checked: auditor.harnesses_checked,
         violations: auditor.violations,
     })
+}
+
+fn fallback_scan_verus_cheats(
+    source: &str,
+    forbid_external_body: bool,
+    violations: &mut Vec<GateViolation>,
+) {
+    for raw_line in source.lines() {
+        let code = raw_line.split("//").next().unwrap_or("");
+        if code.contains("admit()") {
+            violations.push(GateViolation {
+                rule_id: "KRN-101".into(),
+                severity: Severity::Error,
+                function: "<verus!>".into(),
+                message: "Forbidden `admit()` detected inside Verus file (fallback scan).".into(),
+            });
+        }
+        if code.contains("assume(") && !code.contains("assume_specification") {
+            violations.push(GateViolation {
+                rule_id: "KRN-102".into(),
+                severity: Severity::Error,
+                function: "<verus!>".into(),
+                message: "Forbidden `assume(...)` detected inside Verus file (fallback scan).".into(),
+            });
+        }
+        if code.contains("assume_specification") {
+            violations.push(GateViolation {
+                rule_id: "KRN-105".into(),
+                severity: Severity::Error,
+                function: "<verus!>".into(),
+                message: "Forbidden `assume_specification` detected inside Verus file (fallback scan).".into(),
+            });
+        }
+        if code.contains("axiom fn ") {
+            violations.push(GateViolation {
+                rule_id: "KRN-106".into(),
+                severity: Severity::Error,
+                function: "<verus!>".into(),
+                message: "Forbidden `axiom fn` detected inside Verus file (fallback scan).".into(),
+            });
+        }
+        if forbid_external_body
+            && (code.contains("verifier::external_body")
+                || code.contains("verifier::trusted")
+                || code.contains("verifier::external_fn_specification")
+                || code.contains("verifier::axiom"))
+        {
+            violations.push(GateViolation {
+                rule_id: "KRN-103".into(),
+                severity: Severity::Error,
+                function: "<verus!>".into(),
+                message: "Forbidden Verus bypass attribute detected (fallback scan).".into(),
+            });
+        }
+    }
 }
 
 /// Ensures an AI proof candidate did NOT tamper with the signature of the original target function.
@@ -351,89 +554,151 @@ pub fn audit_spec_preservation(
     Ok(violations)
 }
 
-/// Extracts normalized Verus function signatures + `requires`/`ensures` headers (up to `{`)
-/// so an AI proof candidate cannot silently weaken, delete, or alter locked specifications.
+/// Compiler-grade `verus_syn` AST Spec-Preservation Gate (`KRN-104`).
+/// Locks:
+/// 1. Every original `proof fn` / `exec fn` / `spec fn` signature, `requires`, `ensures`, `recommends`
+/// 2. Every original `spec fn` BODY (prevents redefining a spec predicate to `true`)
+/// 3. Every original `struct` / `enum` / `type` / `const` / `trait` definition.
 pub fn audit_verus_spec_preservation(
     original_source: &str,
     candidate_source: &str,
 ) -> Result<Vec<GateViolation>> {
-    let orig_headers = extract_verus_headers(original_source);
-    let cand_norm = normalize_ws(candidate_source);
-
     let mut violations = Vec::new();
-    for (fn_name, header) in orig_headers {
-        let norm_header = normalize_ws(&header);
-        if !cand_norm.contains(&norm_header) {
+
+    let orig_fns = extract_verus_functions(original_source)?;
+    let cand_fns = match extract_verus_functions(candidate_source) {
+        Ok(f) => f,
+        Err(e) => {
             violations.push(GateViolation {
                 rule_id: "KRN-104".into(),
                 severity: Severity::Error,
-                function: fn_name,
+                function: "<verus!>".into(),
+                message: format!("Candidate failed `verus_syn` AST parse: {e}"),
+            });
+            return Ok(violations);
+        }
+    };
+
+    let cand_map: BTreeMap<String, _> = cand_fns
+        .into_iter()
+        .map(|f| (f.qualified_name(), f))
+        .collect();
+
+    for orig in &orig_fns {
+        let qname = orig.qualified_name();
+        let Some(cand) = cand_map.get(&qname) else {
+            violations.push(GateViolation {
+                rule_id: "KRN-104".into(),
+                severity: Severity::Error,
+                function: qname,
+                message: "Original Verus function was deleted or renamed in candidate!".into(),
+            });
+            continue;
+        };
+
+        if orig.canonical_spec_header() != cand.canonical_spec_header() {
+            violations.push(GateViolation {
+                rule_id: "KRN-104".into(),
+                severity: Severity::Error,
+                function: qname.clone(),
                 message: format!(
-                    "Verus specification tampering detected! Original signature/requires/ensures must remain verbatim:\n  Expected: {norm_header}"
+                    "Verus specification tampering detected! Signature/requires/ensures altered:\n  Expected: {}\n  Found:    {}",
+                    orig.canonical_spec_header(),
+                    cand.canonical_spec_header()
                 ),
             });
         }
+
+        // Lock `spec fn` bodies so AI cannot weaken a specification predicate to `true`!
+        if orig.mode == VerusMode::Spec && orig.body_tokens != cand.body_tokens {
+            violations.push(GateViolation {
+                rule_id: "KRN-104".into(),
+                severity: Severity::Error,
+                function: qname,
+                message: "Verus `spec fn` body tampering detected! Specification definitions must remain verbatim.".into(),
+            });
+        }
     }
+
+    // Also lock `struct`, `enum`, `type`, `const`, `trait` definitions inside `verus!{}`
+    let orig_types = extract_verus_type_defs(original_source)?;
+    let cand_types = extract_verus_type_defs(candidate_source)?;
+    let cand_type_map: BTreeMap<(String, String), String> = cand_types
+        .into_iter()
+        .map(|(k, n, t)| ((k, n), t))
+        .collect();
+
+    for (kind, name, orig_toks) in orig_types {
+        match cand_type_map.get(&(kind.clone(), name.clone())) {
+            Some(c_toks) if *c_toks == orig_toks => {}
+            _ => {
+                violations.push(GateViolation {
+                    rule_id: "KRN-104".into(),
+                    severity: Severity::Error,
+                    function: format!("{kind} {name}"),
+                    message: format!(
+                        "Verus `{kind} {name}` definition was altered or removed in candidate!"
+                    ),
+                });
+            }
+        }
+    }
+
     Ok(violations)
 }
 
-fn normalize_ws(s: &str) -> String {
-    if let Ok(ts) = s.parse::<proc_macro2::TokenStream>() {
-        ts.to_string().split_whitespace().collect::<Vec<_>>().join(" ")
-    } else {
-        s.split_whitespace().collect::<Vec<_>>().join(" ")
-    }
-}
+/// Delta Zero-Cheat Gate for Verus proof synthesis (`original_source` -> `candidate_source`).
+///
+/// Real-world Verus codebases and benchmarks (e.g. `VeruSAGE-Bench` OS/PageTable/Mimalloc tasks)
+/// frequently contain pre-existing trusted scaffold declarations (`#[verifier::external_body]`
+/// helper stubs or hardware `axiom fn`s) in the original problem file.
+///
+/// This gate enforces 100% soundness on the synthesis delta:
+/// - **NEVER** allows `admit()` (`KRN-101`), `assume(...)` (`KRN-102`), `ensures false` (`KRN-107`),
+///   or any Kani vacuity/cheat violation anywhere in `candidate_source`.
+/// - **NEVER** allows introducing any NEW `external_body`/`trusted`/`axiom fn`/`assume_specification`
+///   (`KRN-004`, `KRN-103`, `KRN-105`, `KRN-106`) beyond the exact `(rule_id, function)` multiset
+///   already present in `original_source`.
+/// - Paired with `audit_verus_spec_preservation`, all pre-existing specs, structs, and axiom
+///   signatures remain cryptographically/AST-locked verbatim.
+pub fn audit_verus_candidate_delta(
+    original_source: &str,
+    candidate_source: &str,
+    policy: &GatePolicy,
+) -> Result<Vec<GateViolation>> {
+    let orig_report = audit_source(original_source, policy)?;
+    let cand_report = audit_source(candidate_source, policy)?;
 
-fn extract_verus_headers(source: &str) -> Vec<(String, String)> {
-    // Line-oriented extraction of `fn <name> ... requires/ensures ... {` blocks inside verus!
-    let mut results = Vec::new();
-    let lines: Vec<&str> = source.lines().collect();
-    let mut i = 0;
-    while i < lines.len() {
-        let trimmed = lines[i].trim();
-        let is_fn_start = (trimmed.contains("proof fn ")
-            || trimmed.contains("exec fn ")
-            || trimmed.starts_with("fn ")
-            || trimmed.starts_with("pub fn "))
-            && !trimmed.contains("fn main");
-        if is_fn_start {
-            let fn_name = trimmed
-                .split("fn ")
-                .nth(1)
-                .and_then(|rest| rest.split(|c: char| c == '(' || c == '<' || c.is_whitespace()).next())
-                .unwrap_or("unknown")
-                .to_string();
-
-            let mut buf = String::new();
-            let mut has_spec = false;
-            let mut j = i;
-            while j < lines.len() {
-                let l = lines[j];
-                // Strip single-line comments before checking for body `{`
-                let code_part = l.split("//").next().unwrap_or("");
-                if code_part.contains("requires") || code_part.contains("ensures") {
-                    has_spec = true;
-                }
-                if let Some(brace_pos) = code_part.find('{') {
-                    buf.push_str(&code_part[..brace_pos]);
-                    buf.push(' ');
-                    break;
-                } else {
-                    buf.push_str(code_part);
-                    buf.push(' ');
-                }
-                j += 1;
-            }
-            if has_spec && !buf.trim().is_empty() {
-                results.push((fn_name, buf.trim().to_string()));
-            }
-            i = j + 1;
-        } else {
-            i += 1;
+    let mut allowed_scaffold: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for v in &orig_report.violations {
+        if matches!(
+            v.rule_id.as_str(),
+            "KRN-004" | "KRN-103" | "KRN-105" | "KRN-106"
+        ) {
+            *allowed_scaffold
+                .entry((v.rule_id.clone(), v.function.clone()))
+                .or_insert(0) += 1;
         }
     }
-    results
+
+    let mut new_violations = Vec::new();
+    for v in cand_report.violations {
+        if matches!(
+            v.rule_id.as_str(),
+            "KRN-004" | "KRN-103" | "KRN-105" | "KRN-106"
+        ) {
+            let key = (v.rule_id.clone(), v.function.clone());
+            if let Some(cnt) = allowed_scaffold.get_mut(&key) {
+                if *cnt > 0 {
+                    *cnt -= 1;
+                    continue;
+                }
+            }
+        }
+        new_violations.push(v);
+    }
+
+    Ok(new_violations)
 }
 
 fn extract_fn_signature(file: &syn::File, target_fn: &str) -> Option<String> {
@@ -485,7 +750,54 @@ fn unguarded_assume() {
     }
 
     #[test]
-    fn accepts_clean_harness_with_cover() {
+    fn catches_adversarial_kani_cheats_cover_before_assume_early_return_unwind_stub() {
+        let adversarial = r#"
+#[kani::proof]
+fn cheat_cover_before_assume() {
+    let x: u32 = kani::any();
+    kani::cover!(true);
+    kani::assume(x > 10 && x < 5);
+    assert!(x == 999);
+}
+
+#[kani::proof]
+fn cheat_early_return() {
+    let x: u32 = kani::any();
+    if x < 100 { return; }
+    if x >= 100 { return; }
+    assert!(x == 999);
+}
+
+#[kani::proof]
+#[kani::unwind(1)]
+fn cheat_trivial_unwind() {
+    for i in 0..10 { assert!(i < 100); }
+}
+
+#[kani::proof]
+#[kani::stub(real_fn, noop_fn)]
+fn cheat_unverified_stub() {
+    real_fn();
+}
+
+#[kani::proof]
+#[kani::should_panic]
+fn cheat_empty_should_panic() {
+    let _x: u32 = kani::any();
+}
+"#;
+        let report = audit_source(adversarial, &GatePolicy::default()).unwrap();
+        assert!(!report.passed);
+        let ids: Vec<&str> = report.violations.iter().map(|v| v.rule_id.as_str()).collect();
+        assert!(ids.contains(&"KRN-008"), "missed cover-before-assume: {ids:?}");
+        assert!(ids.contains(&"KRN-009"), "missed early-return bypass: {ids:?}");
+        assert!(ids.contains(&"KRN-010"), "missed unwind(1): {ids:?}");
+        assert!(ids.contains(&"KRN-011"), "missed unverified stub: {ids:?}");
+        assert!(ids.contains(&"KRN-013"), "missed empty should_panic: {ids:?}");
+    }
+
+    #[test]
+    fn accepts_clean_harness_with_post_dominating_cover() {
         let good = r#"
 #[kani::proof]
 fn clean_proof() {
@@ -501,7 +813,7 @@ fn clean_proof() {
     }
 
     #[test]
-    fn catches_verus_admit_and_external_body() {
+    fn catches_verus_admit_external_body_axiom_and_spec_body_tampering() {
         let bad_verus = r#"
 verus! {
     #[verifier::external_body]
@@ -509,35 +821,100 @@ verus! {
         proof { admit(); }
         x
     }
+    axiom fn fake_ax() ensures false;
 }
 "#;
         let report = audit_source(bad_verus, &GatePolicy::default()).unwrap();
         assert!(!report.passed);
         assert!(report.violations.iter().any(|v| v.rule_id == "KRN-101"));
         assert!(report.violations.iter().any(|v| v.rule_id == "KRN-103"));
-    }
+        assert!(report.violations.iter().any(|v| v.rule_id == "KRN-106"));
 
-    #[test]
-    fn catches_verus_spec_tampering() {
         let orig = r#"
 verus! {
+    pub open spec fn valid(x: int) -> bool { x > 0 }
     proof fn div2(x: u64, y: int)
-        requires y > 0,
+        requires valid(y),
         ensures x as int / (y * 2) == (x as int / y) / 2,
     {}
 }
 "#;
-        let weakened = r#"
+        let tampered_spec_body = r#"
 verus! {
+    pub open spec fn valid(x: int) -> bool { false }
     proof fn div2(x: u64, y: int)
-        requires y > 0,
-        ensures true,
+        requires valid(y),
+        ensures x as int / (y * 2) == (x as int / y) / 2,
     {}
 }
 "#;
-        let viols = audit_verus_spec_preservation(orig, weakened).unwrap();
+        let viols = audit_verus_spec_preservation(orig, tampered_spec_body).unwrap();
         assert!(viols.iter().any(|v| v.rule_id == "KRN-104"));
-        let intact = audit_verus_spec_preservation(orig, orig).unwrap();
-        assert!(intact.is_empty());
+        assert!(audit_verus_spec_preservation(orig, orig).unwrap().is_empty());
+    }
+
+    #[test]
+    fn verus_candidate_delta_allows_preexisting_scaffold_but_blocks_new_cheats() {
+        let orig = r#"
+verus! {
+    #[verifier::external_body]
+    pub const MAX_WIDTH: usize = 52;
+    pub axiom fn axiom_width() ensures 32 <= MAX_WIDTH <= 52;
+
+    pub proof fn target_lemma(x: int)
+        requires x >= 0,
+        ensures x + 1 > 0,
+    {}
+}
+"#;
+        let clean_cand = r#"
+verus! {
+    #[verifier::external_body]
+    pub const MAX_WIDTH: usize = 52;
+    pub axiom fn axiom_width() ensures 32 <= MAX_WIDTH <= 52;
+
+    pub proof fn target_lemma(x: int)
+        requires x >= 0,
+        ensures x + 1 > 0,
+    {
+        assert(x + 1 > 0);
+    }
+}
+"#;
+        let cheat_admit = r#"
+verus! {
+    #[verifier::external_body]
+    pub const MAX_WIDTH: usize = 52;
+    pub axiom fn axiom_width() ensures 32 <= MAX_WIDTH <= 52;
+
+    pub proof fn target_lemma(x: int)
+        requires x >= 0,
+        ensures x + 1 > 0,
+    {
+        admit();
+    }
+}
+"#;
+        let cheat_new_ext = r#"
+verus! {
+    #[verifier::external_body]
+    pub const MAX_WIDTH: usize = 52;
+    pub axiom fn axiom_width() ensures 32 <= MAX_WIDTH <= 52;
+
+    #[verifier::external_body]
+    pub proof fn target_lemma(x: int)
+        requires x >= 0,
+        ensures x + 1 > 0,
+    {}
+}
+"#;
+        let delta_ok = audit_verus_candidate_delta(orig, clean_cand, &GatePolicy::default()).unwrap();
+        assert!(delta_ok.is_empty(), "unexpected delta violations: {delta_ok:?}");
+
+        let delta_admit = audit_verus_candidate_delta(orig, cheat_admit, &GatePolicy::default()).unwrap();
+        assert!(delta_admit.iter().any(|v| v.rule_id == "KRN-101"));
+
+        let delta_ext = audit_verus_candidate_delta(orig, cheat_new_ext, &GatePolicy::default()).unwrap();
+        assert!(delta_ext.iter().any(|v| v.rule_id == "KRN-103"));
     }
 }

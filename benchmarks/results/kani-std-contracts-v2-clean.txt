@@ -1,0 +1,70 @@
+
+============================================================
+Kernalith V2.0 Persistent Best-First CEGIS | fn `div_nonzero_unchecked` | slice reduced context by 87.0%
+[Iter 1/4] Querying Local model (parent=None, temp=0.15, spent $0.0000)...
+  -> Kani SolverTimeout | score=-150 | 0 checks, 0 failed, 0 covers satisfied
+     diag: SOLVER TIMEOUT after 20s — bound symbolic inputs or avoid unbounded 64-bit `%`/`/` in CBMC.
+[Iter 2/4] Querying Local model (parent=Some(1), temp=0.30, spent $0.0000)...
+  -> Kani SolverTimeout | score=-150 | 0 checks, 0 failed, 0 covers satisfied
+     diag: SOLVER TIMEOUT after 20s — bound symbolic inputs or avoid unbounded 64-bit `%`/`/` in CBMC.
+[Iter 3/4] Querying Local model (parent=Some(2), temp=0.50, spent $0.0000)...
+  -> Kani SolverTimeout | score=-150 | 0 checks, 0 failed, 0 covers satisfied
+     diag: SOLVER TIMEOUT after 20s — bound symbolic inputs or avoid unbounded 64-bit `%`/`/` in CBMC.
+[Iter 4/4] Querying Local model (parent=Some(3), temp=0.65, spent $0.0000)...
+  -> Kani SolverTimeout | score=-150 | 0 checks, 0 failed, 0 covers satisfied
+     diag: SOLVER TIMEOUT after 20s — bound symbolic inputs or avoid unbounded 64-bit `%`/`/` in CBMC.
+
+============================================================
+Kernalith V2.0 Persistent Best-First CEGIS | fn `ring_advance` | slice reduced context by 85.8%
+[Iter 1/4] Querying Local model (parent=None, temp=0.15, spent $0.0000)...
+  -> Kani VacuousCoverUnreachable | score=-200 | 13 checks, 1 failed, 2 covers satisfied
+     diag: [UNREACHABLE] kernalith_generated::verify_ring_advance.cover.1 -> "None case" (at src/lib.rs:103:9 in function kernalith_generated::verify_ring_advance)
+[Iter 2/4] Querying Local model (parent=Some(1), temp=0.30, spent $0.0000)...
+  -> Kani VacuousCoverUnreachable | score=-200 | 13 checks, 1 failed, 2 covers satisfied
+     diag: [UNREACHABLE] kernalith_generated::verify_ring_advance.cover.1 -> "None case" (at src/lib.rs:103:9 in function kernalith_generated::verify_ring_advance)
+[Iter 3/4] Querying Local model (parent=Some(2), temp=0.50, spent $0.0000)...
+  -> Kani VacuousCoverUnreachable | score=-200 | 13 checks, 1 failed, 2 covers satisfied
+     diag: [UNREACHABLE] kernalith_generated::verify_ring_advance.cover.1 -> "None case" (at src/lib.rs:103:9 in function kernalith_generated::verify_ring_advance)
+[Iter 4/4] Querying Local model (parent=Some(3), temp=0.65, spent $0.0000)...
+  -> Kani VacuousCoverUnreachable | score=-200 | 13 checks, 1 failed, 2 covers satisfied
+     diag: [UNREACHABLE] kernalith_generated::verify_ring_advance.cover.1 -> "None case" (at src/lib.rs:103:9 in function kernalith_generated::verify_ring_advance)
+
+============================================================
+Kernalith V2.0 Persistent Best-First CEGIS | fn `align_up_pow2` | slice reduced context by 87.0%
+[Iter 1/4] Querying Local model (parent=None, temp=0.15, spent $0.0000)...
+  -> Kani Failed | score=170 | 22 checks, 2 failed, 2 covers satisfied
+     diag: [FAILURE] kernalith_generated::verify_align_up_pow2.assertion.2 -> "assertion failed: result.is_some()" (at src/lib.rs:100:9 in function kernalith_generated::verify_align_up_pow2)
+[Iter 2/4] Querying Local model (parent=Some(1), temp=0.30, spent $0.0000)...
+  -> Kani Failed | score=135 | 20 checks, 2 failed, 1 covers satisfied
+     diag: [FAILURE] kernalith_generated::verify_align_up_pow2.assertion.2 -> "assertion failed: result.is_some()" (at src/lib.rs:98:5 in function kernalith_generated::verify_align_up_pow2)
+[Iter 3/4] Querying Local model (parent=Some(2), temp=0.50, spent $0.0000)...
+  -> Kani Failed | score=215 | 20 checks, 0 failed, 1 covers satisfied
+     diag: SUMMARY:
+[Iter 4/4] Querying Local model (parent=Some(3), temp=0.65, spent $0.0000)...
+  -> Kani Failed | score=215 | 20 checks, 0 failed, 1 covers satisfied
+     diag: SUMMARY:
+
+============================================================
+Kernalith V2.0 Persistent Best-First CEGIS | fn `checked_split_slice` | slice reduced context by 81.0%
+[Iter 1/4] Querying Local model (parent=None, temp=0.15, spent $0.0000)...
+  -> Kani SolverTimeout | score=-150 | 0 checks, 0 failed, 0 covers satisfied
+     diag: SOLVER TIMEOUT after 20s — bound symbolic inputs or avoid unbounded 64-bit `%`/`/` in CBMC.
+[Iter 2/4] Querying Local model (parent=Some(1), temp=0.30, spent $0.0000)...
+  -> Kani SolverTimeout | score=-150 | 0 checks, 0 failed, 0 covers satisfied
+     diag: SOLVER TIMEOUT after 20s — bound symbolic inputs or avoid unbounded 64-bit `%`/`/` in CBMC.
+[Iter 3/4] Querying Local model (parent=Some(2), temp=0.50, spent $0.0000)...
+  -> Kani SolverTimeout | score=-150 | 0 checks, 0 failed, 0 covers satisfied
+     diag: SOLVER TIMEOUT after 20s — bound symbolic inputs or avoid unbounded 64-bit `%`/`/` in CBMC.
+[Iter 4/4] Querying Local model (parent=Some(3), temp=0.65, spent $0.0000)...
+  -> Kani SolverTimeout | score=-150 | 0 checks, 0 failed, 0 covers satisfied
+     diag: SOLVER TIMEOUT after 20s — bound symbolic inputs or avoid unbounded 64-bit `%`/`/` in CBMC.
+
+================ KERNALITH V2.0 BENCHMARK SCOREBOARD ================
+| Function | Slice Reduction | Iters | Status | Mutants Killed | Cost ($) | Time |
+|---|---:|---:|---|---:|---:|---:|
+| `div_nonzero_unchecked` | 87.0% | 4 | FAILED | 0/0 | $0.0000 | 174.7s |
+| `ring_advance` | 85.8% | 4 | FAILED | 0/0 | $0.0000 | 131.6s |
+| `align_up_pow2` | 87.0% | 4 | FAILED | 0/0 | $0.0000 | 196.8s |
+| `checked_split_slice` | 81.0% | 4 | FAILED | 0/0 | $0.0000 | 218.0s |
+
+SUMMARY: 0/4 verified (0.0%) | Total Cost: $0.0000 | Total Time: 721.2s

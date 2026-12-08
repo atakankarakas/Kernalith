@@ -44,6 +44,44 @@ pub fn diagnose_verus_repair_hints(diagnostic: &str) -> Vec<&'static str> {
     hints
 }
 
+/// Deterministic, error-class-driven Kani & CBMC repair advice (100% domain-general).
+/// Translates Kani API mistakes, overflow checks, and CBMC timeouts into surgical repair hints.
+pub fn diagnose_kani_repair_hints(diagnostic: &str) -> Vec<&'static str> {
+    let lower = diagnostic.to_lowercase();
+    let mut hints = Vec::new();
+
+    if lower.contains("cannot find `assert` in `kani`") || lower.contains("kani::assert") {
+        hints.push(
+            "KANI API ERROR: `kani::assert!` does NOT exist in Kani! Use standard Rust `assert!(...)` and `assert_eq!(...)`.",
+        );
+    }
+    if lower.contains("attempt to add with overflow")
+        || lower.contains("attempt to subtract with overflow")
+        || lower.contains("attempt to multiply with overflow")
+    {
+        hints.push(
+            "ARITHMETIC OVERFLOW IN HARNESS: Symbolic inputs reached `MAX`/`0` edge values and overflowed an expression in your harness or assertion. Add realistic symbolic bounds via `kani::assume(...)` (e.g. `<= 1024`) or use `checked_add`/`wrapping_add` in harness postcondition checks.",
+        );
+    }
+    if lower.contains("solver timeout") || lower.contains("timed out") {
+        hints.push(
+            "CBMC SOLVER TIMEOUT: Unbounded 64-bit `/` or `%` explodes SAT bit-blasting in CBMC. Bound symbolic operands via smaller integer types cast up (e.g. `let a = kani::any::<u16>() as u64;`) or `kani::assume(a <= 256 && b <= 32)`, or check algebraic/bitwise equivalents.",
+        );
+    }
+    if lower.contains("unsatisfiable") || lower.contains("unreachable") {
+        hints.push(
+            "VACUOUS COVER ERROR: A `kani::cover!` probe was UNSATISFIABLE/UNREACHABLE because your `kani::assume(...)` preconditions contradicted the cover condition. Relax or align assumptions so the cover condition is genuinely reachable.",
+        );
+    }
+    if lower.contains("arbitrary") && lower.contains("not implemented") {
+        hints.push(
+            "KANI ARBITRARY ERROR: Slices `&[T]` do not implement `kani::Arbitrary`. Allocate a fixed-size array `let buf: [u8; 8] = kani::any(); let len: usize = kani::any(); kani::assume(len <= buf.len());` and pass `&buf[..len]`.",
+        );
+    }
+
+    hints
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -59,5 +97,8 @@ mod tests {
             "error[E0599]: no method named `spec_index` found for struct `vstd::set::Set<A>`",
         );
         assert!(h2.iter().any(|h| h.contains("choose")));
+
+        let hk = diagnose_kani_repair_hints("error[E0433]: cannot find `assert` in `kani`");
+        assert!(hk.iter().any(|h| h.contains("assert!(...)")));
     }
 }

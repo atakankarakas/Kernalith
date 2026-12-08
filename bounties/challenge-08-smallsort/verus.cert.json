@@ -1,0 +1,28 @@
+{
+  "schema": "kernalith.proof-certificate.v2",
+  "payload": {
+    "ast_gate_passed": true,
+    "backend": "verus",
+    "certified": true,
+    "duration_ms": 748,
+    "errors": 0,
+    "file": "bounties/challenge-08-smallsort/verus/insertion_sort_unbounded.rs",
+    "git_commit": "c52364f28756412de0c1abf4a8c811f41098af17",
+    "kernalith_version": "0.2.0",
+    "rlimit": 20,
+    "source_sha256": "31b729293c6227dcea5421929b270efc6dfded4942f3053b49ef0592d267afb2",
+    "toolchain": {
+      "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "verus": "Verus",
+      "z3": "Z3 version 5.5.0 - 64 bit"
+    },
+    "verified_functions": 3,
+    "verus_verified": true
+  },
+  "attestation": {
+    "algorithm": "ed25519-sha256",
+    "public_key_hex": "282da6d6a543ed92b0072a4379842336c6647956b84c65e72d6e468f3398633f",
+    "payload_sha256": "271a12f384841b63625a94891160a071059673be680d36937b44a8ae57f1c9ec",
+    "signature_hex": "2910ae50e6f290eb3bf643d2561f58f8759828667b311ca1ebe2aa2bc82af738268e065a6f4afefef793b727cd0a79f729077737249d8b9de39e6c9fa8c69b0b"
+  }
+}

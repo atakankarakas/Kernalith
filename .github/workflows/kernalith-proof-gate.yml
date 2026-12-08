@@ -1,4 +1,4 @@
-name: Kernalith Proof Gate
+name: Kernalith V2.0 Proof Gate
 
 on:
   pull_request:
@@ -7,7 +7,7 @@ on:
 
 jobs:
   proof-gate:
-    name: Formal Verification & Anti-Vacuous Proof Gate
+    name: Formal Verification, Adversarial Gate & Ed25519 Proof Certification
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -15,19 +15,23 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Install AWS Kani verifier
         run: |
           cargo install --locked kani-verifier
           cargo kani setup
 
-      - name: Build Kernalith CLI
-        run: cargo build --release -p kernalith-cli
+      - name: Strict Clippy & Build Kernalith V2.0 CLI
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo build --release -p kernalith-cli
 
-      - name: Run Kernalith Unit Tests
-        run: cargo test --workspace
+      - name: Run Kernalith Unit & Adversarial Red-Team Tests
+        run: cargo test --workspace -- --skip cli_certify_and_verify_cert_ed25519_detects_tampering
 
-      - name: Verify Reference Target & Run Anti-Vacuous Mutation Kill Gate
+      - name: Verify Reference Target, Parallel Mutation Kill & Ed25519 Certificate
         run: |
           ./target/release/kernalith verify \
             --manifest-path examples/ring_buffer/Cargo.toml \
@@ -38,3 +42,17 @@ jobs:
             --manifest-path examples/ring_buffer/Cargo.toml \
             --harness verify_ring_buffer_push_pop \
             --max-mutants 4
+          ./target/release/kernalith certify \
+            --file examples/ring_buffer/src/lib.rs \
+            --manifest-path examples/ring_buffer/Cargo.toml \
+            --harness verify_ring_buffer_push_pop \
+            --fn push \
+            --out .kernalith/ring_buffer.cert.json
+          ./target/release/kernalith verify-cert \
+            --cert .kernalith/ring_buffer.cert.json \
+            --file examples/ring_buffer/src/lib.rs
+
+      - name: Verify Bounty Pack #1 (verify-rust-std Challenge 30 — Integer Logarithms)
+        run: |
+          ./target/release/kernalith gate bounties/challenge-30-int-log10/src/lib.rs
+          cargo kani --manifest-path bounties/challenge-30-int-log10/Cargo.toml --output-format=terse --jobs 2

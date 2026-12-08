@@ -1,0 +1,11 @@
+[package]
+name = "kernalith-bounty-c30-int-log10"
+version = "0.2.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Kernalith V2.0 machine-checked Kani verification suite for verify-rust-std Challenge 30 (Integer Logarithms: core::num::imp::int_log10, ilog2, ilog10, checked_ilog2, checked_ilog10, NonZero::ilog2/10)"
+
+[workspace]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -1,108 +1,92 @@
-# AWS & Rust Foundation `verify-rust-std` Target Playbook
+# AWS & Rust Foundation `verify-rust-std` Live Bounty Playbook (Audited 2026-12-08)
 
-This playbook documents Kernalith's live integration and AST audit against the official [`model-checking/verify-rust-std`](https://github.com/model-checking/verify-rust-std) repository (31 challenges, \$5,000–\$25,000 bounties each).
-
----
-
-## 1. Live Kernalith AST Audit on Production Rust `core` Standard Library
-
-Running `kernalith gate` and `kernalith slice` directly against upstream `benchmarks/verify-rust-std/library/core/src/{num,ptr}/*.rs` (with Kernalith's 2026 nightly RFC 3762/3323 AST normalizer):
-
-- **22 / 23 `core::num` and `core::ptr` stdlib source files parsed cleanly** with zero panics.
-- **Minimal Proof Slicing (`core/src/ptr/mod.rs` — `swap_nonoverlapping`):**
-  - `3,149 lines -> 95 lines` (**97.6% character reduction**) while preserving `#[cfg(kani)]` imports and transitive helpers.
-- **Zero-Cheat & Anti-Vacuous AST Gate Audit on Merged `core` Kani Harnesses:**
-  - `core/src/ptr/mod.rs`: **9 Kani proof harnesses** audited -> **PASS**
-  - `core/src/ptr/const_ptr.rs`: **2 Kani proof harnesses** audited -> **PASS**
-  - `core/src/ptr/mut_ptr.rs`: **2 Kani proof harnesses** audited -> **PASS**
-  - `core/src/num/mod.rs`: **1 Kani proof harness** audited -> **PASS**
-  - `core/src/ptr/non_null.rs`: **48 Kani proof harnesses** audited -> **4 harnesses flagged by `KRN-005`** for using `kani::assume(...)` with zero `kani::cover!` reachability probes:
-    - `non_null_check_align_offset`
-    - `non_null_check_slice_from_raw_parts`
-    - `non_null_check_get_unchecked_mut`
-    - `non_null_check_is_aligned_to`
-
-> **Actionable PR Opportunity:** Submitting a lightweight PR adding `kani::cover!` non-vacuity probes to those 4 `NonNull` harnesses (or documenting them in an issue) is an immediate zero-cost credibility touchpoint with AWS Kani / `verify-rust-std` maintainers.
+This playbook documents Kernalith V2.0's live GitHub & AST audit against [`model-checking/verify-rust-std`](https://github.com/model-checking/verify-rust-std) (synced to `f94155e`, `nightly-2026-11-21`), distinguishing **truly unclaimed cash bounties** from already-merged or `Accepted Solution`-labeled PRs.
 
 ---
 
-## 2. Complete Catalog of All 31 Official `verify-rust-std` Challenges
+## 1. Live Kernalith V2.0 Adversarial Gate Audit on Upstream Rust `core` & `alloc`
 
-Audited directly from `doc/src/challenges/*.md`:
+Running `kernalith gate` (with CFG post-dominance `KRN-008`, silent early-return `KRN-009`, trivial `unwind` `KRN-010`, and `KRN-005`) across 167 merged upstream Kani harnesses:
 
-| ID | Challenge | Status | Bounty | Primary Engine Fit |
-|---|---|---|---|---|
-| 0001 | `core` transmuting methods | Resolved | \$10,000 | Kani |
-| 0002 | **Core raw-pointer memory intrinsics** (`copy`, `copy_nonoverlapping`, `typed_swap`, `write_bytes`, `volatile_*`) | **Open** | **\$10,000** | Kani + Contracts |
-| 0003 | Raw pointer arithmetic operations | Resolved | N/A | Kani |
-| 0004 | **BTreeMap `btree::node` memory safety** | **Open** | **\$10,000** | Verus / VeriFast |
-| 0005 | Inductive `linked_list` iteration | Resolved | \$20,000 | VeriFast / Verus |
-| 0006 | Safety of `NonNull` | Resolved | N/A | Kani |
-| 0007 | **Atomic types & atomic intrinsics** | **Open** | **\$10,000** | Kani / Miri |
-| 0008 | **Contracts for `SmallSort`** (`small_sort`, `swap_if_less`, `insertion_sort_shift_left`, `sort4_stable`) | **Open** | **\$10,000** | Kani + Loop Contracts / Verus |
-| 0009 | Safe abstractions for `core::time::Duration` | Resolved | N/A | Kani |
-| 0010 | **Memory safety of `String`** | **Open** | **\$10,000** | Kani / Verus |
-| 0011 | Numeric primitive types | Resolved | N/A | Kani |
-| 0012 | Safety of `NonZero` | Resolved | \$10,000 | Kani |
-| 0013 | **Safety of `CStr`** (`from_ptr`, `from_bytes_with_nul`, `strlen`, `to_str`, `Invariant`) | **Open** | **\$10,000** | **Kani (Bounded Allowed!)** |
-| 0014 | Primitive numeric conversions | Resolved | — | Kani |
-| 0015 | Contracts and tests for SIMD intrinsics | Resolved | \$20,000 | Kani |
-| 0016 | **Safety of `Iterator` functions** | **Open** | **\$10,000** | Kani / Verus |
-| 0017 | **Safety of `slice` functions** (unbounded, generic `T`) | **Open** | **\$10,000** | Verus / Flux |
-| 0018 | **Safety of `slice` iter functions** | **Open** | **\$10,000** | Kani / Verus |
-| 0019 | Safety of `RawVec` functions | Resolved | \$10,000 | Kani |
-| 0020 | **`str::pattern` char-related functions (pt 1)** | **Open** | **\$25,000** | Kani / Verus |
-| 0021 | **`str::pattern` substring-related functions (pt 2)** | **Open** | **\$25,000** | Kani / Verus |
-| 0022 | **Safety of `str` iter functions** | **Open** | **\$10,000** | Kani / Verus |
-| 0023 | **Safety of `Vec` functions (pt 1)** | **Open** | **\$15,000** | Kani / Verus |
-| 0024 | **Safety of `Vec` functions (pt 2)** | **Open** | **\$15,000** | Kani / Verus |
-| 0025 | **Safety of `VecDeque` functions** | **Open** | **\$10,000** | Kani / Verus |
-| 0026 | **Reference-counted `Rc` implementation** | **Open** | **\$10,000** | Verus / VeriFast |
-| 0027 | **Atomically reference-counted `Arc` implementation** | **Open** | **\$10,000** | Verus / VeriFast |
-| 0028 | **Float-to-decimal `flt2dec` (Dragon & Grisu)** (`assume_init`, lifetime laundering) | **Open** | **\$5,000** | **Kani (Primitive Types Only!)** |
-| 0029 | **Safety of `Box`** | **Open** | **\$15,000** | Kani / Verus |
-| 0030 | **Safety & correctness of `ilog2` / `ilog10` (`int_log10`)** (opened Nov 2026!) | **Open** | TBD | **Kani (Bit-Vector / Z3 Sweet Spot!)** |
-| 0031 | **Safety of `BinaryHeap` functions** | **Open** | TBD | Kani / Verus |
+- **13 stdlib modules passed cleanly** (`alloc/boxed` 71 harnesses, `core/time` 24 harnesses, `core/ptr/{mod,const_ptr,mut_ptr,unique}` 20 harnesses, `core/num/dec2flt`, `core/slice/mod`, `alloc/vec_deque`).
+- **3 upstream files flagged with real vacuity / missing-cover findings (9 concrete violations):**
+  - `library/core/src/ptr/non_null.rs` (48 harnesses audited -> **7 violations**):
+    - `KRN-009` (silent early-return guard without post-dominating `kani::cover!`): `non_null_check_addr`, `non_null_check_align_offset`, `non_null_check_align_offset_negative`
+    - `KRN-005` (`kani::assume` with zero `kani::cover!` reachability probes): `non_null_check_align_offset`, `non_null_check_slice_from_raw_parts`, `non_null_check_get_unchecked_mut`, `non_null_check_is_aligned_to`
+  - `library/core/src/slice/ascii.rs` -> `KRN-005`: `check_is_ascii`
+  - `library/core/src/slice/memchr.rs` -> `KRN-005`: `check_memchr_aligned_equiv_naive`
 
-**Total open bounty pool across active challenges:** **\$245,000+ USD** across 21 open challenges!
+> **Immediate Credibility PR Opportunity:** Upstream PR `#831` (*"Fix vacuous `should_panic` harnesses for `Duration`"* on 2026-12-07) confirms the committee actively merges anti-vacuity fixes. Submitting clean `kani::cover!` reachability probes for these 9 flagged harnesses is a fast, zero-risk trust builder with AWS Kani reviewers.
 
 ---
 
-## 3. Top 3 First-Strike Bounty Targets for Kernalith (Highest Signal / Fastest Time-to-PR)
+## 2. Live Status Audit of All 31 Official Challenges (GitHub Reality Check: 2026-12-08)
 
-### Target #1: Challenge 30 — Integer Logarithms (`ilog2`, `ilog10`, `int_log10`)
-- **Why first:** Opened `2026/11/02` (fresh, minimal competition), pure integer bit-level arithmetic + `NonZero::new_unchecked` safety + result-bound assertions (`b^r <= n < b^(r+1)`), 64-bit target only.
-- **Exact files:** `library/core/src/num/imp/int_log10.rs`, `library/core/src/num/int_macros.rs`, `library/core/src/num/uint_macros.rs`, `library/core/src/num/nonzero.rs`.
-- **Kernalith Workflow:**
-  ```bash
-  kernalith slice benchmarks/verify-rust-std/library/core/src/num/imp/int_log10.rs --fn u64_impl
-  kernalith prove --file <isolated_int_log10.rs> --fn u64_impl --manifest-path <Cargo.toml> --harness verify_u64_ilog10
-  kernalith mutate <isolated_int_log10.rs> --fn u64_impl --manifest-path <Cargo.toml> --harness verify_u64_ilog10
-  kernalith certify --manifest-path <Cargo.toml> --file <isolated_int_log10.rs> --fn u64_impl --harness verify_u64_ilog10
-  ```
+> **Critical Insight:** Static markdown files in `doc/src/challenges/` lag behind live GitHub PR approvals. Below is the **verified live status** cross-checked against `gh pr list --label "Accepted Solution"` and tracking issue comments as of **2026-12-08**:
 
-### Target #2: Challenge 13 — Safety of `CStr` (**\$10,000 USD**)
-- **Why second:** Explicitly permits **bounded Kani harnesses** ("Harnesses may be bounded"), well-scoped surface (`from_bytes_until_nul`, `from_bytes_with_nul`, `count_bytes`, `is_empty`, `to_bytes`, `to_bytes_with_nul`, `bytes`, `to_str`, `as_ptr`, plus unsafe `from_ptr`, `from_bytes_with_nul_unchecked`, `strlen`).
-- **Exact location:** `core::ffi::c_str` (`library/core/src/ffi/c_str.rs`).
-- **Kernalith Edge:** Automatic AST mutation kills guarantee no vacuous `kani::assume` precondition slips past `verify-rust-std` reviewers.
+| ID | Challenge | Live Status (2026-12-08) | Bounty | Approved Tool Requirement | Kernalith Bounty Pack |
+|---|---|---|---:|---|---|
+| 0001 | `core` transmuting methods | Merged / Resolved | \$10,000 | Kani | — |
+| 0002 | Core raw-pointer intrinsics | **Merged (#649)** | \$10,000 | Kani | — |
+| 0003 | Raw pointer arithmetic | Merged / Resolved | N/A | Kani | — |
+| 0004 | **`BTreeMap` `btree::node`** | **UNCLAIMED** (`#77`) | **\$10,000** | VeriFast (unbounded heap) | Wave 2 (`verify-verifast`) |
+| 0005 | Inductive `linked_list` | Merged / Resolved | \$20,000 | VeriFast | — |
+| 0006 | Safety of `NonNull` | Merged / Resolved | N/A | Kani | Anti-vacuity audit ready |
+| 0007 | **Atomic types & intrinsics** | **UNACCEPTED** (`#83`, PRs `#825/#828` unreviewed) | **\$10,000** | VeriFast / Kani | Wave 2 |
+| 0008 | **`SmallSort` contracts & safety** | **UNACCEPTED** (`#56`, no Accepted Solution) | **\$10,000** | Kani + Loop/Deductive (VeriFast/Verus) | **[`bounties/challenge-08-smallsort/`](../bounties/challenge-08-smallsort/) — VERIFIED!** |
+| 0009 | `core::time::Duration` | Merged / Resolved | N/A | Kani | — |
+| 0010 | **Memory safety of `String`** | **UNACCEPTED** (`#61`, PR `#558` `CHANGES_REQUESTED`) | **\$10,000** | Kani + Unbounded UTF-8 (VeriFast/Verus) | **[`bounties/challenge-10-string/`](../bounties/challenge-10-string/) — VERIFIED!** |
+| 0011 | Numeric primitives | Merged / Resolved | N/A | Kani | — |
+| 0012 | Safety of `NonZero` | **Merged (#637/#663)** | \$10,000 | Kani | — |
+| 0013 | Safety of `CStr` | **Merged (#638)** | \$10,000 | Kani | — |
+| 0014 | Primitive conversions | Merged / Resolved | — | Kani | — |
+| 0015 | SIMD intrinsics | Merged / Resolved | \$20,000 | Kani | — |
+| 0016 | **`Iterator` functions** | **UNACCEPTED** (`#280`, PR `#807` unreviewed) | **\$10,000** | Kani / VeriFast | Wave 2 |
+| 0017 | `slice` functions | Accepted PR (`#742`, VeriFast) | \$10,000 | VeriFast | — |
+| 0018 | **`slice` iter functions** | **UNACCEPTED** (`#282`, unbounded generic `T`) | **\$10,000** | VeriFast / Flux | Wave 2 |
+| 0019 | `RawVec` functions | Merged / Resolved | \$10,000 | Kani | — |
+| 0020 | `str::pattern` char (pt 1) | Accepted PR (`#740`) | \$25,000 | VeriFast | — |
+| 0021 | **`str::pattern` substring (pt 2)** | **UNACCEPTED** (`#278`, PR `#827` unreviewed) | **\$25,000** | VeriFast / Kani | Wave 2 |
+| 0022 | **`str` iter functions** | **UNACCEPTED** (`#279`, PR `#832` unreviewed) | **\$10,000** | VeriFast / Kani | Wave 2 |
+| 0023 | **`Vec` functions (pt 1)** | **UNACCEPTED** (`#284`, unbounded generic `T`) | **\$15,000** | VeriFast + Kani | Wave 2 |
+| 0024 | **`Vec` functions (pt 2)** | **UNACCEPTED** (`#285`, unbounded generic `T`) | **\$15,000** | VeriFast + Kani | Wave 2 |
+| 0025 | `VecDeque` functions | Accepted PR (`#681`) | \$10,000 | Kani / VeriFast | — |
+| 0026 | `Rc` implementation | Accepted PR (`#582`) | \$10,000 | Kani / VeriFast | — |
+| 0027 | **`Arc` implementation** | **UNACCEPTED** (`#383`, PR `#817` unreviewed) | **\$10,000** | VeriFast + Kani | Wave 2 |
+| 0028 | **`flt2dec` (Dragon & Grisu)** | **UNACCEPTED** (`#524`, PR `#819` unreviewed) | **\$5,000** | Kani (primitive floats) | Wave 2 |
+| 0029 | Safety of `Box` | **Merged (#639)** | \$15,000 | Kani | — |
+| 0030 | **Integer Logarithms (`ilog2`/`ilog10`/`int_log10`)** | **UNACCEPTED** (`#728`, only 1 draft PR `#788`) | **TBD** | **Kani (100% Unbounded Bit-Vector!)** | **[`bounties/challenge-30-int-log10/`](../bounties/challenge-30-int-log10/) — VERIFIED!** |
+| 0031 | `BinaryHeap` functions | Accepted PR (`#758`) | TBD | Kani | — |
 
-### Target #3: Challenge 28 — Float-to-Decimal `flt2dec` (**\$5,000 USD**)
-- **Why third:** Opened `2026/01/01`, restricted to primitive float types only, 12 well-defined safe-API-wrapping-unsafe functions (`digits_to_dec_str`, `to_shortest_str`, `format_shortest`, `format_exact`, etc.) where the core obligation is proving `MaybeUninit::assume_init()` initialization safety and slice bounds.
-- **Exact location:** `library/core/src/num/flt2dec/`.
+**Remaining genuinely unaccepted cash bounty pool:** **\$140,000+ USD** across 12 unaccepted challenges (`#4`, `#7`, `#8`, `#10`, `#16`, `#18`, `#21`, `#22`, `#23`, `#24`, `#27`, `#28`) + `#30` (`TBD`).
 
 ---
 
-## 4. Reproducing the Upstream `verify-rust-std` Audit Locally
+## 3. Approved Tool Strategy (Why Kernalith V2.0 Supports Kani + `verify-std` + VeriFast + Flux + Verus)
 
-```bash
-git clone --depth 1 --filter=blob:none --sparse https://github.com/model-checking/verify-rust-std.git benchmarks/verify-rust-std
-cd benchmarks/verify-rust-std
-git sparse-checkout set doc/src library/core/src/num library/core/src/ptr
-cd ../..
+Per `doc/src/tools.md`, `verify-rust-std` CI currently approves: **Kani, VeriFast, Flux, ESBMC, KMIR, RAPx**.
+- **Important:** `Verus` is NOT yet on the `verify-rust-std` approved CI list (it requires a Tool Application PR first). However, Verus proofs establish the exact mathematical invariants & inductive loops that translate cleanly into **VeriFast** separation-logic annotations (which IS approved and is winning the unbounded generic `T` challenges `#4`, `#17`, `#20`, `#23`, `#24`, `#27`!).
+- Kernalith V2.0 ships direct runners for:
+  - `kernalith verify-std --std-path <verify-rust-std/library> --harness <H>` (exact AWS CI unstable flags `-Z function-contracts -Z mem-predicates -Z float-lib -Z c-ffi -Z loop-contracts -Z quantifiers -Z stubbing`)
+  - `kernalith verify-verifast <FILE>`
+  - `kernalith verify-flux --manifest-path <Cargo.toml>`
 
-# Slice core::ptr::swap_nonoverlapping (3,149 -> 95 lines, 97.6% reduction)
-kernalith slice benchmarks/verify-rust-std/library/core/src/ptr/mod.rs --fn swap_nonoverlapping
+---
 
-# Audit all 48 Kani proof harnesses in core::ptr::NonNull
-kernalith gate benchmarks/verify-rust-std/library/core/src/ptr/non_null.rs
-```
+## 4. Machine-Verified Local Bounty Proof Packs (Ready to Port to `verify-rust-std` Fork PRs)
+
+1. **[`bounties/challenge-30-int-log10/`](../bounties/challenge-30-int-log10/) — Challenge 30 (`core::num::imp::int_log10`, `ilog2`, `ilog10`, `NonZero`)**
+   - **10 / 10 Kani harnesses VERIFIED** (unbounded across full `u8`..`u128`, `usize`, `i8`..`i128`, `isize` domains using exact `POW10_U128` + modular 3-regime `u128` decomposition).
+   - **Adversarial CFG Gate:** PASS (0 violations).
+   - **Parallel Anti-Vacuous Mutation Kill:** `4/4 (100%)` on `u8_impl`, `3/3 (100%)` on `u32_impl`.
+   - **Ed25519 Signed Proof Certificate:** `bounties/challenge-30-int-log10/proof.cert.json` (`VALID`).
+2. **[`bounties/challenge-08-smallsort/`](../bounties/challenge-08-smallsort/) — Challenge 8 (`core::slice::sort::shared::smallsort`, \$10,000 USD)**
+   - **Kani Suite:** Verifies `swap_if_less`, `sort4_stable` (exact stability via `(key, orig_idx)`), `sort8_stable` + `bidirectional_merge`, **`sort9_optimal` & `sort13_optimal` complete polymorphic proofs via Knuth's Zero-One Principle**, `insertion_sort_shift_left`, `small_sort_general_with_scratch`, and `has_efficient_in_place_swap`.
+   - **Unbounded Verus Companion (`verus/insertion_sort_unbounded.rs`):** `3 verified, 0 errors` proving **arbitrary slice length** sortedness + exact `Multiset` permutation preservation, with **4/4 (100%) Verus mutation kill** + Ed25519 certificate (`verus.cert.json`).
+3. **[`bounties/challenge-10-string/`](../bounties/challenge-10-string/) — Challenge 10 (`alloc::string::String`, \$10,000 USD)**
+   - **Kani Suite:** Verifies `pop`, `remove`, `insert`, `insert_str`, `split_off`, `from_utf16le`, and `into_boxed_str` across symbolic 1-, 2-, 3-, and 4-byte UTF-8 characters using exact RFC 3629 UTF-8 validation.
+   - **Unbounded Verus Companion (`verus/utf8_string_unbounded.rs`):** `4 verified, 0 errors` proving **arbitrary-length unbounded** UTF-8 validity preservation for `insert_str`, `split_off`, `remove`, and `replace_range` (directly answering the `CHANGES_REQUESTED` unbounded gate on `#558`) + Ed25519 certificate (`verus.cert.json`).
+
+### Next Step to Submit a Bounty PR Upstream
+1. Fork `model-checking/verify-rust-std` and install the exact CI toolchain in `rust-toolchain.toml` (`nightly-2026-11-21`) + Kani pin in `tool_config/kani-version.toml`.
+2. Port the verified harnesses from `bounties/challenge-30-int-log10/` (or `challenge-08-smallsort` / `challenge-10-string`) into `library/core` / `library/alloc`, verify locally via `kernalith verify-std --std-path library --harness <name>`, run `kernalith gate`, and open a clean PR referencing the tracking issue (`#728`, `#56`, or `#61`).

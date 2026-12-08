@@ -3,7 +3,10 @@
 .kernalith/
 *.log
 .env
+data/
 examples/*/target
+bounties/*/target
 benchmarks/verusage-bench/
 benchmarks/verify-rust-std/
 *.long-type-*.txt
+.verus-solver-log/
