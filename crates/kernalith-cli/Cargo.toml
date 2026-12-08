@@ -1,0 +1,21 @@
+[package]
+name = "kernalith-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "kernalith"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+kernalith-ast = { path = "../kernalith-ast" }
+kernalith-mutate = { path = "../kernalith-mutate" }
+kernalith-search = { path = "../kernalith-search" }
+kernalith-verifier = { path = "../kernalith-verifier" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true

@@ -1,0 +1,11 @@
+[package]
+name = "kernalith-mutate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+prettyplease.workspace = true
+serde.workspace = true
+syn.workspace = true

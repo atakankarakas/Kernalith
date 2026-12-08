@@ -1,0 +1,40 @@
+name: Kernalith Proof Gate
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  proof-gate:
+    name: Formal Verification & Anti-Vacuous Proof Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install AWS Kani verifier
+        run: |
+          cargo install --locked kani-verifier
+          cargo kani setup
+
+      - name: Build Kernalith CLI
+        run: cargo build --release -p kernalith-cli
+
+      - name: Run Kernalith Unit Tests
+        run: cargo test --workspace
+
+      - name: Verify Reference Target & Run Anti-Vacuous Mutation Kill Gate
+        run: |
+          ./target/release/kernalith verify \
+            --manifest-path examples/ring_buffer/Cargo.toml \
+            --harness verify_ring_buffer_push_pop \
+            --no-cache
+          ./target/release/kernalith mutate examples/ring_buffer/src/lib.rs \
+            --fn push \
+            --manifest-path examples/ring_buffer/Cargo.toml \
+            --harness verify_ring_buffer_push_pop \
+            --max-mutants 4

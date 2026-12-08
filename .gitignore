@@ -1,0 +1,9 @@
+/target
+**/.DS_Store
+.kernalith/
+*.log
+.env
+examples/*/target
+benchmarks/verusage-bench/
+benchmarks/verify-rust-std/
+*.long-type-*.txt

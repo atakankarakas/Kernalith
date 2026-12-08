@@ -1,0 +1,16 @@
+[package]
+name = "kernalith-search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+kernalith-ast = { path = "../kernalith-ast" }
+kernalith-verifier = { path = "../kernalith-verifier" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
