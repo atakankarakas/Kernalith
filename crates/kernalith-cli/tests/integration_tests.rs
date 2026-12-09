@@ -213,7 +213,7 @@ fn mcp_stdio_initialize_tools_list_and_gate_call() {
 
     let list: Value = serde_json::from_str(lines[1]).unwrap();
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 8, "expected 8 V2.0 MCP tools");
+    assert_eq!(tools.len(), 14, "expected 14 V3.0 MCP tools");
 
     let gate_resp: Value = serde_json::from_str(lines[2]).unwrap();
     assert_eq!(gate_resp["result"]["isError"], false);
@@ -290,5 +290,85 @@ fn cli_certify_and_verify_cert_ed25519_detects_tampering() {
     assert!(
         !verify_bad.status.success(),
         "tampered certificate MUST be rejected by Ed25519 verification!"
+    );
+}
+
+#[test]
+fn cli_v3_repo_map_diagnose_and_dsse_intoto_attestation() {
+    // 1. PageRank RepoMap over Kernalith's own workspace
+    let map_out = Command::new(kernalith_bin())
+        .args([
+            "--json",
+            "repo-map",
+            workspace_root().join("crates").to_str().unwrap(),
+            "--max-files",
+            "8",
+        ])
+        .output()
+        .expect("run repo-map");
+    assert!(map_out.status.success(), "repo-map failed: {:?}", map_out);
+    let map_json: Value = serde_json::from_slice(&map_out.stdout).expect("valid repo-map json");
+    assert!(map_json["files_scanned"].as_u64().unwrap_or(0) >= 10);
+    assert!(!map_json["map_text"].as_str().unwrap_or("").is_empty());
+
+    // 2. AutoVerus/VeruSAGE + VeriFast repair advisor
+    let diag_out = Command::new(kernalith_bin())
+        .args([
+            "--json",
+            "diagnose",
+            "--backend",
+            "verifast",
+            "--diagnostic",
+            "No matching heap chunk: points_to(p, _)",
+        ])
+        .output()
+        .expect("run diagnose");
+    assert!(diag_out.status.success());
+    let diag_json: Value = serde_json::from_slice(&diag_out.stdout).unwrap();
+    assert!(diag_json["hint_count"].as_u64().unwrap_or(0) >= 1);
+
+    // 3. in-toto v1 DSSE Envelope issuance & verification
+    let verus_file = workspace_root().join("examples/verus_allocator/src/main.rs");
+    let tmp = tempfile::tempdir().unwrap();
+    let dsse_path = tmp.path().join("verus_allocator.intoto.jsonl");
+    let key_path = tmp.path().join("dsse_ed25519.key");
+
+    let cert_out = Command::new(kernalith_bin())
+        .args([
+            "--json",
+            "certify",
+            "--dsse",
+            "--file",
+            verus_file.to_str().unwrap(),
+            "--signing-key",
+            key_path.to_str().unwrap(),
+            "--out",
+            dsse_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run certify --dsse");
+    assert!(
+        cert_out.status.success(),
+        "certify --dsse failed: {}",
+        String::from_utf8_lossy(&cert_out.stderr)
+    );
+    let env: Value = serde_json::from_str(&std::fs::read_to_string(&dsse_path).unwrap()).unwrap();
+    assert_eq!(env["payloadType"], "application/vnd.in-toto+json");
+
+    let verify_dsse = Command::new(kernalith_bin())
+        .args([
+            "--json",
+            "verify-cert",
+            "--cert",
+            dsse_path.to_str().unwrap(),
+            "--file",
+            verus_file.to_str().unwrap(),
+        ])
+        .output()
+        .expect("verify dsse");
+    assert!(
+        verify_dsse.status.success(),
+        "authentic in-toto DSSE must verify: {}",
+        String::from_utf8_lossy(&verify_dsse.stdout)
     );
 }

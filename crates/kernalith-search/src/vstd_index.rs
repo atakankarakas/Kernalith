@@ -152,6 +152,37 @@ impl VstdIndex {
         Ok(idx)
     }
 
+    /// Parses VeriFast `.rsspec` separation-logic specification files (`lemma`, `pred`, `fix`)
+    /// and merges them into the BM25 lemma index for unified multi-verifier search.
+    pub fn add_verifast_rsspec_dir(&mut self, rsspec_dir: &Path) -> usize {
+        let mut added = 0usize;
+        for entry in WalkDir::new(rsspec_dir).into_iter().filter_map(|e| e.ok()) {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let p = entry.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("rsspec") {
+                continue;
+            }
+            let Ok(src) = fs::read_to_string(p) else {
+                continue;
+            };
+            let rel = p
+                .strip_prefix(rsspec_dir)
+                .unwrap_or(p)
+                .to_string_lossy()
+                .replace(['/', '\\'], "::");
+            let mod_path = format!("verifast::{}", rel.trim_end_matches(".rsspec"));
+            let parsed = parse_verifast_rsspec(&src, &mod_path);
+            added += parsed.len();
+            self.lemmas.extend(parsed);
+        }
+        if added > 0 {
+            self.rebuild_bm25();
+        }
+        added
+    }
+
     pub fn save(&self, cache_path: &Path) -> Result<()> {
         if let Some(parent) = cache_path.parent() {
             fs::create_dir_all(parent)?;
@@ -331,9 +362,87 @@ fn tokenize_for_bm25(text: &str) -> HashMap<String, usize> {
     counts
 }
 
+/// Extracts `lemma`, `pred`, and `fix` declarations from a VeriFast `.rsspec` file.
+pub fn parse_verifast_rsspec(source: &str, module_path: &str) -> Vec<VstdLemma> {
+    let mut out = Vec::new();
+    let lines: Vec<&str> = source.lines().collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        let kind_prefix = if trimmed.starts_with("lemma ") || trimmed.starts_with("lemma_auto ") {
+            Some("lemma")
+        } else if trimmed.starts_with("pred ") {
+            Some("pred")
+        } else if trimmed.starts_with("fix ") {
+            Some("fix")
+        } else {
+            None
+        };
+        if let Some(kind) = kind_prefix {
+            let mut decl = trimmed.to_string();
+            let mut j = i + 1;
+            while j < lines.len() && j < i + 8 && !decl.contains(';') && !decl.contains('{') {
+                decl.push(' ');
+                decl.push_str(lines[j].trim());
+                j += 1;
+            }
+            let after_kw = decl
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("")
+                .split(['(', '<', ';', '{'])
+                .next()
+                .unwrap_or("")
+                .to_string();
+            if !after_kw.is_empty() {
+                let req = decl
+                    .find("req ")
+                    .map(|p| {
+                        let rest = &decl[p + 4..];
+                        rest.split(';').next().unwrap_or(rest).trim().to_string()
+                    });
+                let ens = decl
+                    .find("ens ")
+                    .map(|p| {
+                        let rest = &decl[p + 4..];
+                        rest.split(';').next().unwrap_or(rest).trim().to_string()
+                    });
+                out.push(VstdLemma {
+                    module_path: module_path.to_string(),
+                    name: after_kw,
+                    impl_type: Some(format!("verifast_{kind}")),
+                    is_broadcast: trimmed.starts_with("lemma_auto "),
+                    signature: decl.chars().take(180).collect(),
+                    requires: req,
+                    ensures: ens,
+                });
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_and_indexes_verifast_rsspec_lemmas() {
+        let rsspec = r#"
+lemma_auto points_to_limits<T>(p: *T)
+    req [?f]p |-> ?v;
+    ens [f]p |-> v &*& p as usize + std::mem::size_of::<T>() <= usize::MAX;
+pred slice_own<T>(p: *T, n: usize; vs: list<T>);
+"#;
+        let parsed = parse_verifast_rsspec(rsspec, "verifast::std::ptr");
+        assert_eq!(parsed.len(), 2);
+        assert!(parsed[0].is_broadcast);
+        assert_eq!(parsed[0].name, "points_to_limits");
+        assert_eq!(parsed[1].name, "slice_own");
+    }
 
     #[test]
     fn indexes_and_retrieves_real_vstd_lemmas_if_present() {

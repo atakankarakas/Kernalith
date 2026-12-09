@@ -176,6 +176,43 @@ pub fn generate_tier0_verus_candidates(
         tactics.push(("tier0-div-mod-broadcast", body));
     }
 
+    // Tactic 3b (VeruSAGE integer_ring): Modular/polynomial arithmetic via `by (integer_ring)`
+    if ensures_raw.contains('%') || ensures_raw.contains('*') {
+        let mut body = existing_prefix.clone();
+        for clause in &ensures_clauses {
+            body.push_str(&format!("assert({clause}) by (integer_ring);\n"));
+        }
+        tactics.push(("tier0-integer-ring", body));
+    }
+
+    // Tactic 3c (VeruSAGE reveal_with_fuel): Bounded unfolding for opaque/recursive spec functions
+    if !opaque_specs.is_empty() {
+        let mut body = existing_prefix.clone();
+        for op in &opaque_specs {
+            body.push_str(&format!("reveal_with_fuel({op}, 3);\n"));
+        }
+        for clause in &ensures_clauses {
+            body.push_str(&format!("assert({clause});\n"));
+        }
+        tactics.push(("tier0-reveal-with-fuel", body));
+    }
+
+    // Tactic 3d (VeruSAGE vstd::bits + vstd::math broadcast): Bitwise & min/max/abs properties
+    if ensures_raw.contains("<<")
+        || ensures_raw.contains(">>")
+        || ensures_raw.contains("min(")
+        || ensures_raw.contains("max(")
+        || ensures_raw.contains("abs(")
+    {
+        let mut body = format!(
+            "{existing_prefix}broadcast use vstd::bits::group_bits_axioms, vstd::math::group_math_properties;\n"
+        );
+        for clause in &ensures_clauses {
+            body.push_str(&format!("assert({clause});\n"));
+        }
+        tactics.push(("tier0-bits-math-broadcast", body));
+    }
+
     // Tactic 4: Constant / bounded evaluation (`by (compute)`)
     if ensures_raw.contains("<<")
         || ensures_raw.contains(">>")

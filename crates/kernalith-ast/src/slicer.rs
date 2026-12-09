@@ -568,6 +568,306 @@ pub fn slice_workspace_function(manifest_path: &Path, target_fn: &str) -> Result
     })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RankedSymbol {
+    pub kind: String,
+    pub name: String,
+    pub signature: String,
+    pub inbound_refs: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RankedFile {
+    pub path: String,
+    pub pagerank: f64,
+    pub lines: usize,
+    pub symbols: Vec<RankedSymbol>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepoMapReport {
+    pub root: String,
+    pub files_scanned: usize,
+    pub total_symbols: usize,
+    pub ranked_files: Vec<RankedFile>,
+    pub map_text: String,
+}
+
+/// Builds an Aider-inspired PageRank architectural symbol map over all `.rs` files under `root_dir`.
+/// Extracts struct/enum/trait/fn/method definitions and cross-file identifier references, weights
+/// edges inversely by symbol fan-out, runs 20 iterations of deterministic PageRank (d = 0.85),
+/// and produces a compact token-budgeted summary (`map_text`) for LLM context packing.
+pub fn build_repo_map(
+    root_dir: &Path,
+    max_files: usize,
+    max_chars: usize,
+) -> Result<RepoMapReport> {
+    let mut rs_files = Vec::new();
+    for entry in WalkDir::new(root_dir)
+        .into_iter()
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            !matches!(
+                name.as_ref(),
+                "target" | ".git" | "node_modules" | ".kernalith" | "dist" | "build"
+            )
+        })
+        .filter_map(|e| e.ok())
+    {
+        if entry.file_type().is_file()
+            && entry.path().extension().and_then(|s| s.to_str()) == Some("rs")
+        {
+            rs_files.push(entry.path().to_path_buf());
+        }
+    }
+    rs_files.sort();
+    if rs_files.is_empty() {
+        bail!("No `.rs` files found under {}", root_dir.display());
+    }
+
+    struct FileInfo {
+        rel_path: String,
+        lines: usize,
+        defs: Vec<(String, String, String)>, // (kind, name, signature)
+        refs: BTreeSet<String>,
+    }
+
+    const COMMON_NOISE: &[&str] = &[
+        "new", "default", "clone", "fmt", "eq", "cmp", "from", "into", "len", "is_empty", "iter",
+        "next", "get", "set", "push", "pop", "ok", "err", "some", "none", "main", "tests", "test",
+        "String", "Vec", "Option", "Result", "Box", "Path", "PathBuf", "Self", "usize", "u8",
+        "u32", "u64", "i32", "i64", "bool", "str",
+    ];
+
+    let mut files_info: Vec<FileInfo> = Vec::new();
+    let mut sym_to_def_files: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut sym_ref_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut total_symbols = 0usize;
+
+    for path in &rs_files {
+        let Ok(src) = fs::read_to_string(path) else {
+            continue;
+        };
+        let rel_path = path
+            .strip_prefix(root_dir)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let lines = src.lines().count();
+        let mut defs: Vec<(String, String, String)> = Vec::new();
+        let mut refs: BTreeSet<String> = BTreeSet::new();
+
+        if let Ok(parsed) = crate::parse_rust_lenient(&src, "parse file for repo map") {
+            for item in &parsed.items {
+                match item {
+                    Item::Struct(s) => {
+                        let n = s.ident.to_string();
+                        let mut c = RefCollector::default();
+                        c.visit_item_struct(s);
+                        refs.extend(c.idents);
+                        defs.push(("struct".into(), n.clone(), format!("struct {n}")));
+                    }
+                    Item::Enum(e) => {
+                        let n = e.ident.to_string();
+                        let mut c = RefCollector::default();
+                        c.visit_item_enum(e);
+                        refs.extend(c.idents);
+                        defs.push(("enum".into(), n.clone(), format!("enum {n}")));
+                    }
+                    Item::Trait(tr) => {
+                        let n = tr.ident.to_string();
+                        let mut c = RefCollector::default();
+                        c.visit_item_trait(tr);
+                        refs.extend(c.idents);
+                        defs.push(("trait".into(), n.clone(), format!("trait {n}")));
+                    }
+                    Item::Fn(f) => {
+                        let n = f.sig.ident.to_string();
+                        let sig = f.sig.to_token_stream().to_string();
+                        let mut c = RefCollector::default();
+                        c.visit_item_fn(f);
+                        refs.extend(c.idents);
+                        defs.push(("fn".into(), n, compact_sig(&sig)));
+                    }
+                    Item::Impl(imp) => {
+                        let self_ty = impl_self_type_name(imp);
+                        for m in &imp.items {
+                            if let ImplItem::Fn(mf) = m {
+                                let m_name = mf.sig.ident.to_string();
+                                let sig = mf.sig.to_token_stream().to_string();
+                                refs.extend(collect_refs(m));
+                                defs.push((
+                                    "method".into(),
+                                    m_name,
+                                    format!("{self_ty}::{}", compact_sig(&sig)),
+                                ));
+                            }
+                        }
+                    }
+                    Item::Type(t) => {
+                        let n = t.ident.to_string();
+                        defs.push(("type".into(), n.clone(), format!("type {n}")));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if src.contains("verus!") {
+            if let Ok(vfns) = crate::verus_ast::extract_verus_functions(&src) {
+                for vf in vfns {
+                    defs.push(("verus_fn".into(), vf.name.clone(), compact_sig(&vf.signature)));
+                }
+            }
+        }
+
+        let file_idx = files_info.len();
+        total_symbols += defs.len();
+        for (_, name, _) in &defs {
+            if name.len() >= 3 && !COMMON_NOISE.contains(&name.as_str()) {
+                let entry = sym_to_def_files.entry(name.clone()).or_default();
+                if !entry.contains(&file_idx) {
+                    entry.push(file_idx);
+                }
+            }
+        }
+        for r in &refs {
+            if r.len() >= 3 && !COMMON_NOISE.contains(&r.as_str()) {
+                *sym_ref_counts.entry(r.clone()).or_insert(0) += 1;
+            }
+        }
+        files_info.push(FileInfo {
+            rel_path,
+            lines,
+            defs,
+            refs,
+        });
+    }
+
+    let n = files_info.len();
+    if n == 0 {
+        bail!("No readable `.rs` files under {}", root_dir.display());
+    }
+
+    // Build weighted directed edges: referencing file u -> defining file v
+    let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+    for (u, info) in files_info.iter().enumerate() {
+        let mut weights: BTreeMap<usize, f64> = BTreeMap::new();
+        for sym in &info.refs {
+            if let Some(def_files) = sym_to_def_files.get(sym) {
+                let fanout = def_files.len() as f64;
+                // Rare cross-file definitions carry stronger architectural centrality
+                let w = 1.0 / fanout;
+                for &v in def_files {
+                    if v != u {
+                        *weights.entry(v).or_insert(0.0) += w;
+                    }
+                }
+            }
+        }
+        adj[u] = weights.into_iter().collect();
+    }
+
+    // Deterministic PageRank (damping = 0.85, 20 iterations)
+    let damping = 0.85_f64;
+    let mut rank = vec![1.0 / n as f64; n];
+    for _ in 0..20 {
+        let mut next = vec![(1.0 - damping) / n as f64; n];
+        let mut dangling = 0.0_f64;
+        for u in 0..n {
+            let out_sum: f64 = adj[u].iter().map(|(_, w)| *w).sum();
+            if out_sum <= 0.0 {
+                dangling += rank[u];
+            } else {
+                for &(v, w) in &adj[u] {
+                    next[v] += damping * rank[u] * (w / out_sum);
+                }
+            }
+        }
+        let share = damping * dangling / n as f64;
+        for r in &mut next {
+            *r += share;
+        }
+        rank = next;
+    }
+
+    let mut ranked_files: Vec<RankedFile> = files_info
+        .into_iter()
+        .enumerate()
+        .map(|(idx, info)| {
+            let mut syms: Vec<RankedSymbol> = info
+                .defs
+                .into_iter()
+                .map(|(kind, name, signature)| {
+                    let inbound_refs = *sym_ref_counts.get(&name).unwrap_or(&0);
+                    RankedSymbol {
+                        kind,
+                        name,
+                        signature,
+                        inbound_refs,
+                    }
+                })
+                .collect();
+            syms.sort_by(|a, b| {
+                b.inbound_refs
+                    .cmp(&a.inbound_refs)
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+            syms.truncate(12);
+            RankedFile {
+                path: info.rel_path,
+                pagerank: (rank[idx] * 10_000.0).round() / 10_000.0,
+                lines: info.lines,
+                symbols: syms,
+            }
+        })
+        .collect();
+
+    ranked_files.sort_by(|a, b| {
+        b.pagerank
+            .partial_cmp(&a.pagerank)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    let files_scanned = ranked_files.len();
+    let keep = if max_files == 0 {
+        ranked_files.len()
+    } else {
+        max_files.min(ranked_files.len())
+    };
+    ranked_files.truncate(keep);
+
+    let budget = if max_chars == 0 { 16_000 } else { max_chars };
+    let mut map_text = String::new();
+    for rf in &ranked_files {
+        let mut block = format!("{} (rank={:.4}, {}L):\n", rf.path, rf.pagerank, rf.lines);
+        for s in &rf.symbols {
+            block.push_str(&format!("  - [{}] {} (refs={})\n", s.kind, s.signature, s.inbound_refs));
+        }
+        if map_text.len() + block.len() > budget && !map_text.is_empty() {
+            break;
+        }
+        map_text.push_str(&block);
+    }
+
+    Ok(RepoMapReport {
+        root: root_dir.display().to_string(),
+        files_scanned,
+        total_symbols,
+        ranked_files,
+        map_text,
+    })
+}
+
+fn compact_sig(sig: &str) -> String {
+    let single = sig.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single.len() > 110 {
+        format!("{}...", &single[..107])
+    } else {
+        single
+    }
+}
+
 fn render_single_item(item: &Item) -> String {
     let synthetic = syn::File {
         shebang: None,
@@ -642,5 +942,37 @@ impl<T: ZeroablePrimitive> NonZero<T> {
         let report = slice_function(src, "new_unchecked").expect("nightly stdlib should slice");
         assert!(report.sliced_code.contains("new_unchecked"));
         assert!(report.sliced_code.contains("NonZero"));
+    }
+
+    #[test]
+    fn builds_pagerank_repo_map_favoring_core_types() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            src.join("core_model.rs"),
+            "pub struct CoreState { pub x: u64 }\npub fn validate_state(s: &CoreState) -> bool { s.x > 0 }\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("worker_a.rs"),
+            "use crate::core_model::{CoreState, validate_state};\npub fn run_a(s: &CoreState) -> bool { validate_state(s) }\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("worker_b.rs"),
+            "use crate::core_model::{CoreState, validate_state};\npub fn run_b(s: &CoreState) -> bool { validate_state(s) }\n",
+        )
+        .unwrap();
+        fs::write(src.join("leaf.rs"), "pub fn unused_leaf() -> u32 { 7 }\n").unwrap();
+
+        let map = build_repo_map(tmp.path(), 10, 4096).expect("repo map succeeds");
+        assert_eq!(map.files_scanned, 4);
+        assert_eq!(
+            map.ranked_files[0].path, "src/core_model.rs",
+            "most-referenced file should rank #1: {:?}",
+            map.ranked_files
+        );
+        assert!(map.map_text.contains("struct CoreState"));
     }
 }

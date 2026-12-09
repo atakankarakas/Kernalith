@@ -1,12 +1,30 @@
-# Kernalith V2.0
+# Kernalith V3.0
 
-**The Autonomous Formal Verification Engine, Adversarial Proof Gate & Bounty Verification Kit for Critical Rust Systems.**
+**Multi-Backend Formal Verification Engine, Adversarial Proof Gate, Supply-Chain Auditor & Cryptographic Attestation Toolkit for Critical Rust Systems.**
 
-Kernalith turns critical Rust systems code (`unsafe` blocks, allocators, sorting networks, UTF-8 `String` internals, numeric primitives, OS kernels, storage engines) into **machine-checked, mutation-killed, Ed25519-certified proofs** across **AWS Kani (`verify-std`)**, **Verus + Z3**, **VeriFast**, and **Flux**—while blocking vacuous "AI-slop" proofs at CI time and slashing LLM proof-synthesis cost via a 0-token deterministic **Tier-0 Parallel Auto-Prover**.
+Kernalith turns critical Rust systems code (`unsafe` blocks, allocators, sorting networks, UTF-8 `String` internals, numeric primitives, OS kernels, storage engines) into **machine-checked, mutation-killed, Ed25519 and in-toto DSSE certified proofs** across **AWS Kani (`verify-std`)**, **Verus + Z3**, **VeriFast + `refinement-checker`**, **Flux**, **Creusot**, and **RAPx**, while blocking vacuous proofs at CI time and slashing LLM proof-synthesis cost via a 0-token deterministic **Tier-0 Parallel Auto-Prover**.
 
 ---
 
-## What's New in V2.0 (Engine Architecture)
+## What's New in V3.0 (Ecosystem Integrations)
+
+1. **VeriFast Separation-Logic Proof Gate (`KRN-201`..`KRN-206`) + VeruSAGE Invalid Syntax Pre-Checker (`KRN-108`):**
+   - Audits `//@` and `/*@ ... @*/` VeriFast annotations to block `assume(...)`, `admit`, vacuous `req false;`, unproven bodyless axiom `lemma` declarations, `#[verifast::trusted]`, and missing `on_unwind_ens` on `unsafe fn`.
+   - Catches LLM Lean/Dafny syntax hallucinations inside `verus!{}` (`fix x;`, `intro x;`, `choose x: T ensuring`, `reveal opaque spec fn`) in 0ms before invoking Verus.
+2. **Aider-Inspired PageRank Workspace RepoMap (`kernalith repo-map` / `kernalith_repo_map`):**
+   - Builds a cross-file Rust/Verus symbol reference graph, runs 20 iterations of deterministic PageRank (`d = 0.85`), and outputs a compact token-budgeted map of high-centrality files and types.
+3. **AutoVerus + VeruSAGE 18-Class Repair Engine, VeriFast Repair Advisor & Houdini Ghost Pruner:**
+   - Expanded `diagnose_verus_repair_hints` (distinguishing `InvFailFront`/`InvFailEnd`, `DecFail`, `ArithmeticFlow`, `PreCondFailVecLen`, `RustAssert`, `ExecinGhost`, `UnxProofBlock`, `bit_vector`, opaque/fuel), added `diagnose_verifast_repair_hints`, clean-room `houdini_prune_ghost_lines`, VeriFast `.rsspec` BM25 indexing, and Tier-0 `integer_ring`, `reveal_with_fuel`, and `vstd::bits`/`vstd::math` tactics.
+4. **Hardened Multi-Backend Verifiers & Rust Security Audit (`kernalith security-audit`):**
+   - Added timeout + Unix process-group teardown to `run_verifast`, plus `run_refinement_checker`, `run_creusot`, `run_rapx`, and `run_rust_security_audit` (strict clippy, `cargo-audit`, `cargo-deny`, `cargo-semver-checks`, unsafe inventory, explicitly reporting missing tools as `unavailable`).
+5. **Standard in-toto v1 Statement + DSSE Envelope (`kernalith certify --dsse`):**
+   - Emits RFC-compliant `application/vnd.in-toto+json` DSSE envelopes signed with Ed25519 PAE alongside backward-compatible `kernalith.proof-certificate.v2` certificates, auto-detected by `kernalith verify-cert`.
+6. **14-Tool Native Rust MCP Server (`kernalith mcp`):**
+   - Upgraded from 8 to 14 JSON-RPC 2.0 tools (`kernalith_slice`, `kernalith_repo_map`, `kernalith_gate`, `kernalith_verify_kani`, `kernalith_verify_verus`, `kernalith_verify_std`, `kernalith_verify_verifast`, `kernalith_refinement_check`, `kernalith_verify_flux`, `kernalith_search_vstd`, `kernalith_diagnose_repair`, `kernalith_mutate`, `kernalith_security_audit`, `kernalith_verify_cert`).
+
+---
+
+## Core Architecture (V2.0 Foundation)
 
 1. **Compiler-Grade `verus_syn` AST Engine & Multi-File Workspace Slicer (`kernalith-ast`):**
    - Real `verus_syn` AST parsing for `verus!{}` blocks, transitive **Verus Minimal Proof Slicing** (`slice_verus_function`), surgical body patching (`patch_verus_fn_body`), and multi-file Cargo workspace slicing (`slice_workspace_function` via `cargo_metadata` + `walkdir`) alongside 2026 nightly `core`/`std` RFC 3762/3323 normalization (**81%–97.6%** context reduction).
@@ -54,27 +72,32 @@ cargo install --path crates/kernalith-cli --force
 
 ---
 
-## CLI Reference (All 17 Subcommands)
+## CLI Reference (All 23 Subcommands)
 
 ```bash
-kernalith doctor                                                   # Check rustc, cargo-kani, verus, z3, verifast, flux, ollama
-kernalith slice <FILE> --fn <FN>                                   # Minimal transitive Rust/Verus AST dependency slice
-kernalith slice-workspace --manifest-path <TOML> --fn <FN>         # Multi-file Cargo workspace dependency slicer
-kernalith gate <FILE>                                              # Adversarial Kani (KRN-001..013) + Verus (KRN-101..107) Gate
+kernalith doctor                                                   # Check rustc, kani, verus, z3, verifast, refinement-checker, flux, creusot, rapx, cargo-audit/deny/mutants
+kernalith repo-map [DIR] [--max-files 20] [--max-chars 12000]      # Aider-inspired PageRank architectural symbol map
+kernalith slice <FILE> --fn <FN> [--workspace-manifest <TOML>]     # Minimal transitive Rust/Verus AST dependency slice
+kernalith gate <FILE>                                              # Adversarial Kani (KRN-001..013) + Verus (KRN-101..108) + VeriFast (KRN-201..206) Gate
+kernalith diagnose --backend verus|verifast|kani --diagnostic <E>  # AutoVerus/VeruSAGE + VeriFast + Kani structured repair advisor
+kernalith security-audit --manifest-path Cargo.toml                # Rust supply-chain & static analysis audit (clippy, cargo-audit, cargo-deny, unsafe count)
 kernalith mutate <FILE> --fn <FN> [--manifest-path <TOML> --harness <H> | --verus]
 kernalith verify --manifest-path <TOML> --harness <H>              # Cached Kani verification + Miri pre-filter
 kernalith verify-std --std-path <DIR> --harness <H>                # Direct AWS `verify-rust-std` unstable Kani runner
 kernalith verify-verus <FILE> [--fn <FN>] [--rlimit 20]            # Live Verus `--output-json --profile` + Zero-Cheat Gate
-kernalith verify-verifast <FILE>                                   # VeriFast separation-logic verifier runner
+kernalith verify-verifast <FILE>                                   # Hardened VeriFast separation-logic verifier runner
+kernalith refinement-check --original <A.rs> --verified <B.rs>     # VeriFast MIR refinement equivalence check
 kernalith verify-flux --manifest-path <TOML>                       # Flux refinement-type verifier runner
-kernalith index-vstd [--vstd-dir <DIR>] [--query <Q>]              # Build/search official 1,074-lemma `vstd` BM25 index
+kernalith verify-creusot --manifest-path <TOML>                    # Creusot deductive Why3 verifier runner
+kernalith verify-rapx --manifest-path <TOML>                       # Artisan-Lab RAPx MIR UAF/leak static analyzer
+kernalith index-vstd [--vstd-dir <DIR>] [--query <Q>]              # Build/search official 1,074-lemma `vstd` + VeriFast `.rsspec` BM25 index
 kernalith prove --file <FILE> --fn <FN> --manifest-path <TOML> --harness <H>
 kernalith bench --file <FILE> --manifest-path <TOML> --fns <A,B,C>
 kernalith prove-verus <FILE> [--max-iters 5] [--rlimit 20] [--no-memory]
 kernalith bench-verus --files <F1,F2> [--max-iters N] [--no-memory] [--report-out MD]
-kernalith certify --file <FILE> [--manifest-path <TOML> --harness <H> --fn <FN>] --out <CERT.json>
-kernalith verify-cert --cert <CERT.json>                           # Verify Ed25519 signature, payload digest & source SHA-256
-kernalith mcp                                                      # Start 8-tool JSON-RPC 2.0 MCP stdio server
+kernalith certify --file <FILE> [--dsse] --out <CERT.json>         # Ed25519 v2 Proof Certificate or in-toto v1 DSSE Envelope
+kernalith verify-cert --cert <CERT.json> [--file <SRC.rs>]         # Verify Ed25519 v2 OR in-toto v1 DSSE signature & source SHA-256
+kernalith mcp                                                      # Start 14-tool JSON-RPC 2.0 MCP stdio server
 ```
 
 ---

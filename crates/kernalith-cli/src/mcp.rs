@@ -1,18 +1,25 @@
 use crate::cert::verify_certificate;
 use anyhow::Result;
-use kernalith_ast::{audit_source, slice_function, GatePolicy};
+use kernalith_ast::{audit_source, build_repo_map, slice_function, GatePolicy};
 use kernalith_mutate::generate_mutants;
-use kernalith_search::VstdIndex;
-use kernalith_verifier::{run_kani, run_kani_verify_std, run_verus};
+use kernalith_search::{
+    diagnose_kani_repair_hints, diagnose_verifast_repair_hints, diagnose_verus_repair_hints,
+    VstdIndex,
+};
+use kernalith_verifier::{
+    run_flux, run_kani, run_kani_verify_std, run_refinement_checker, run_rust_security_audit,
+    run_verifast, run_verus,
+};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 
 /// Runs a zero-dependency JSON-RPC 2.0 Model Context Protocol (MCP) stdio server
-/// so AI coding agents (Claude Code, Cursor, Antigravity, Codex) can mathematically
-/// verify their own Rust code with Kernalith V2.0's Adversarial Gate, Kani, Verus,
-/// `verify-rust-std` runner, official `vstd` Lemma Search, Mutation Engine, and Ed25519 Certificates.
+/// exposing Kernalith V3.0's 14 tools to AI coding agents (Antigravity, Claude Code, Cursor, Codex):
+/// AST slicing, Aider-style PageRank RepoMap, Kani/Verus/VeriFast Zero-Cheat Gate, Kani, Verus,
+/// verify-rust-std, VeriFast, refinement-checker, Flux, vstd+rsspec Lemma Search, AutoVerus/VeruSAGE
+/// repair advisor, AST Mutation testing, Rust Security Audit, and Ed25519 / in-toto DSSE verifier.
 pub fn run_mcp_stdio_server() -> Result<()> {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
@@ -126,12 +133,25 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "kernalith_gate",
-            "description": "Run Kernalith's Adversarial CFG + `verus_syn` Zero-Cheat Gate (blocks assume(false), cover-before-assume, early-return vacuity, unwind(1), unverified stubs, admit(), axiom fn, external_body).",
+            "name": "kernalith_repo_map",
+            "description": "Build an Aider-inspired PageRank architectural symbol map of a Rust workspace/directory so agents locate high-centrality types, traits, and functions immediately.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "file": { "type": "string", "description": "Absolute path to Rust/Verus source file" }
+                    "dir": { "type": "string", "description": "Absolute path to Rust crate or workspace root" },
+                    "max_files": { "type": "integer", "description": "Max top-ranked files to include (default 20)" },
+                    "max_chars": { "type": "integer", "description": "Max characters for compact map text (default 12000)" }
+                },
+                "required": ["dir"]
+            }
+        },
+        {
+            "name": "kernalith_gate",
+            "description": "Run Kernalith's Adversarial CFG + `verus_syn` + VeriFast Zero-Cheat Gate (KRN-001..013 Kani, KRN-101..108 Verus & VeruSAGE syntax, KRN-201..206 VeriFast ghost annotations).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": { "type": "string", "description": "Absolute path to Rust/Verus/VeriFast source file" }
                 },
                 "required": ["file"]
             }
@@ -173,15 +193,67 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "kernalith_search_vstd",
-            "description": "BM25 search over official Verus `vstd` library lemmas (`pub proof fn` / `pub broadcast proof fn`) with exact import paths and requires/ensures.",
+            "name": "kernalith_verify_verifast",
+            "description": "Run VeriFast Zero-Cheat Gate (KRN-201..206) + hardened VeriFast for Rust separation-logic verification with structured repair hints.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Verus expression, spec snippet, or mathematical query" },
-                    "top_k": { "type": "integer", "description": "Number of lemmas to return (default 5)" }
+                    "file": { "type": "string", "description": "Absolute path to VeriFast-annotated .rs file" },
+                    "extra_args": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional extra CLI args passed to verifast"
+                    }
+                },
+                "required": ["file"]
+            }
+        },
+        {
+            "name": "kernalith_refinement_check",
+            "description": "Run VeriFast MIR `refinement-checker` comparing original and verified Rust files to confirm executable semantics are preserved.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "original": { "type": "string", "description": "Absolute path to original .rs file" },
+                    "verified": { "type": "string", "description": "Absolute path to verified .rs file" }
+                },
+                "required": ["original", "verified"]
+            }
+        },
+        {
+            "name": "kernalith_verify_flux",
+            "description": "Run Flux refinement-type verification (`cargo flux`) on a Rust crate.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "manifest_path": { "type": "string", "description": "Absolute path to Cargo.toml" }
+                },
+                "required": ["manifest_path"]
+            }
+        },
+        {
+            "name": "kernalith_search_vstd",
+            "description": "BM25 search over official Verus `vstd` lemmas and optional VeriFast `.rsspec` specs with exact import paths and requires/ensures.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Verus/VeriFast expression, spec snippet, or mathematical query" },
+                    "top_k": { "type": "integer", "description": "Number of lemmas to return (default 5)" },
+                    "rsspec_dir": { "type": "string", "description": "Optional directory containing VeriFast .rsspec files to merge into search" }
                 },
                 "required": ["query"]
+            }
+        },
+        {
+            "name": "kernalith_diagnose_repair",
+            "description": "Translate raw Verus, VeriFast, or Kani compiler/solver errors into surgical AutoVerus/VeruSAGE-grade repair hints.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "backend": { "type": "string", "enum": ["verus", "verifast", "kani"], "description": "Target verifier backend" },
+                    "diagnostic": { "type": "string", "description": "Raw error output from the verifier" }
+                },
+                "required": ["backend", "diagnostic"]
             }
         },
         {
@@ -198,12 +270,23 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "kernalith_verify_cert",
-            "description": "Cryptographically verify an Ed25519-signed Kernalith v2 Proof-Carrying Certificate and optionally check the live source file SHA-256.",
+            "name": "kernalith_security_audit",
+            "description": "Run a Rust supply-chain & static analysis audit (strict clippy, cargo-audit, cargo-deny, cargo-semver-checks, unsafe inventory) with explicit unavailable reporting.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "cert_path": { "type": "string", "description": "Absolute path to .cert.json" },
+                    "manifest_path": { "type": "string", "description": "Absolute path to Cargo.toml" }
+                },
+                "required": ["manifest_path"]
+            }
+        },
+        {
+            "name": "kernalith_verify_cert",
+            "description": "Cryptographically verify an Ed25519-signed Kernalith v2 Proof Certificate or standard in-toto v1 DSSE Envelope and optionally check live source SHA-256.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cert_path": { "type": "string", "description": "Absolute path to .cert.json or .intoto.jsonl" },
                     "source_file": { "type": "string", "description": "Optional path to source .rs file to verify hash binding" }
                 },
                 "required": ["cert_path"]
@@ -219,6 +302,13 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
             let target_fn = args["target_fn"].as_str().unwrap_or("");
             let src = fs::read_to_string(file)?;
             let report = slice_function(&src, target_fn)?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "kernalith_repo_map" => {
+            let dir = args["dir"].as_str().unwrap_or(".");
+            let max_files = args["max_files"].as_u64().unwrap_or(20) as usize;
+            let max_chars = args["max_chars"].as_u64().unwrap_or(12_000) as usize;
+            let report = build_repo_map(Path::new(dir), max_files, max_chars)?;
             Ok(serde_json::to_value(report)?)
         }
         "kernalith_gate" => {
@@ -246,7 +336,11 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
                 }));
             }
             let report = run_verus(Path::new(file), None, rlimit, None)?;
-            Ok(serde_json::to_value(report)?)
+            let hints = diagnose_verus_repair_hints(&report.raw_summary);
+            Ok(json!({
+                "report": report,
+                "repair_hints": hints
+            }))
         }
         "kernalith_verify_std" => {
             let std_path = args["std_library_path"].as_str().unwrap_or("");
@@ -254,15 +348,75 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
             let report = run_kani_verify_std(Path::new(std_path), harness, &[])?;
             Ok(serde_json::to_value(report)?)
         }
+        "kernalith_verify_verifast" => {
+            let file = args["file"].as_str().unwrap_or("");
+            let src = fs::read_to_string(file)?;
+            let gate = audit_source(&src, &GatePolicy::default())?;
+            if !gate.passed {
+                return Ok(json!({
+                    "verified": false,
+                    "blocked_by_gate": true,
+                    "gate_report": gate
+                }));
+            }
+            let extra_owned: Vec<String> = args["extra_args"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let extra_refs: Vec<&str> = extra_owned.iter().map(|s| s.as_str()).collect();
+            let report = run_verifast(Path::new(file), &extra_refs)?;
+            let hints = diagnose_verifast_repair_hints(&report.raw_summary);
+            Ok(json!({
+                "report": report,
+                "repair_hints": hints
+            }))
+        }
+        "kernalith_refinement_check" => {
+            let orig = args["original"].as_str().unwrap_or("");
+            let ver = args["verified"].as_str().unwrap_or("");
+            let report = run_refinement_checker(Path::new(orig), Path::new(ver), &[])?;
+            let hints = diagnose_verifast_repair_hints(&report.raw_summary);
+            Ok(json!({
+                "report": report,
+                "repair_hints": hints
+            }))
+        }
+        "kernalith_verify_flux" => {
+            let manifest = args["manifest_path"].as_str().unwrap_or("");
+            let report = run_flux(Path::new(manifest), &[])?;
+            Ok(serde_json::to_value(report)?)
+        }
         "kernalith_search_vstd" => {
             let query = args["query"].as_str().unwrap_or("");
             let top_k = args["top_k"].as_u64().unwrap_or(5) as usize;
             let root = std::env::current_dir()?;
-            let index = VstdIndex::load_or_build(&root);
+            let mut index = VstdIndex::load_or_build(&root);
+            if let Some(rsspec_dir) = args["rsspec_dir"].as_str() {
+                index.add_verifast_rsspec_dir(Path::new(rsspec_dir));
+            }
             let hits = index.search(query, top_k);
             Ok(json!({
                 "indexed_lemmas": index.len(),
                 "hits": hits
+            }))
+        }
+        "kernalith_diagnose_repair" => {
+            let backend = args["backend"].as_str().unwrap_or("verus");
+            let diagnostic = args["diagnostic"].as_str().unwrap_or("");
+            let hints = match backend {
+                "verus" => diagnose_verus_repair_hints(diagnostic),
+                "verifast" => diagnose_verifast_repair_hints(diagnostic),
+                "kani" => diagnose_kani_repair_hints(diagnostic),
+                other => anyhow::bail!("Unsupported backend `{other}` (use verus, verifast, or kani)"),
+            };
+            Ok(json!({
+                "backend": backend,
+                "hint_count": hints.len(),
+                "hints": hints
             }))
         }
         "kernalith_mutate" => {
@@ -272,6 +426,11 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
             let src = fs::read_to_string(file)?;
             let mutants = generate_mutants(&src, target_fn, max_mutants)?;
             Ok(serde_json::to_value(mutants)?)
+        }
+        "kernalith_security_audit" => {
+            let manifest = args["manifest_path"].as_str().unwrap_or("");
+            let report = run_rust_security_audit(Path::new(manifest))?;
+            Ok(serde_json::to_value(report)?)
         }
         "kernalith_verify_cert" => {
             let cert_path = args["cert_path"].as_str().unwrap_or("");

@@ -10,7 +10,11 @@ cargo_metadata.workspace = true
 prettyplease.workspace = true
 proc-macro2 = "1.0"
 quote.workspace = true
+regex.workspace = true
 serde.workspace = true
 syn.workspace = true
 verus_syn.workspace = true
 walkdir.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

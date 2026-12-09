@@ -5,10 +5,14 @@ pub mod verus_ast;
 use anyhow::{Context, Result};
 
 pub use gate::{
-    audit_source, audit_spec_preservation, audit_verus_candidate_delta,
-    audit_verus_spec_preservation, GatePolicy, GateReport, GateViolation, Severity,
+    audit_source, audit_spec_preservation, audit_verifast_annotations, audit_verus_candidate_delta,
+    audit_verus_spec_preservation, check_verus_invalid_syntax, GatePolicy, GateReport,
+    GateViolation, Severity,
 };
-pub use slicer::{slice_function, slice_workspace_function, SliceReport};
+pub use slicer::{
+    build_repo_map, slice_function, slice_workspace_function, RankedFile, RankedSymbol,
+    RepoMapReport, SliceReport,
+};
 pub use verus_ast::{
     extract_proof_statements, extract_verus_functions, list_target_proof_fns, patch_verus_fn_body,
     slice_verus_function, VerusFnItem, VerusMode,

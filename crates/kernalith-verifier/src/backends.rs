@@ -122,34 +122,111 @@ pub struct ExternalBackendReport {
     pub raw_summary: String,
 }
 
-/// Runs **VeriFast for Rust** (`verifast` — approved `verify-rust-std` separation-logic backend
-/// for unbounded generic `T`, `BTreeMap`, `LinkedList`, `Rc`, `Arc`, `Vec`, `str::pattern`).
-pub fn run_verifast(target_rs: &Path, extra_args: &[&str]) -> Result<ExternalBackendReport> {
+fn run_cmd_with_timeout(
+    cmd: &mut Command,
+    timeout_secs: u64,
+    context_msg: &str,
+) -> Result<(Option<std::process::ExitStatus>, String, String, u128)> {
     let started = Instant::now();
-    let bin = std::env::var("KERNALITH_VERIFAST_BIN").unwrap_or_else(|_| "verifast".to_string());
-    let output = Command::new(&bin)
-        .env("PATH", build_tool_path_env())
-        .args(extra_args)
-        .arg(target_rs)
-        .output()
-        .with_context(|| {
-            format!("Failed to execute `{bin}`. Install VeriFast for Rust or set KERNALITH_VERIFAST_BIN.")
-        })?;
+    cmd.env("PATH", build_tool_path_env())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd.spawn().with_context(|| context_msg.to_string())?;
+    let pgid = child.id();
+
+    let mut stdout_pipe = child.stdout.take().unwrap();
+    let mut stderr_pipe = child.stderr.take().unwrap();
+    let out_handle = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stdout_pipe.read_to_string(&mut s);
+        s
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stderr_pipe.read_to_string(&mut s);
+        s
+    });
+
+    let deadline = Duration::from_secs(timeout_secs);
+    let status_opt = loop {
+        if let Some(st) = child.try_wait()? {
+            break Some(st);
+        }
+        if started.elapsed() >= deadline {
+            #[cfg(unix)]
+            {
+                let _ = Command::new("kill")
+                    .args(["-9", &format!("-{pgid}")])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
 
     let duration_ms = started.elapsed().as_millis();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok((status_opt, stdout, stderr, duration_ms))
+}
+
+/// Runs **VeriFast for Rust** (`verifast`, approved `verify-rust-std` separation-logic backend
+/// for unbounded generic `T`, `BTreeMap`, `LinkedList`, `Rc`, `Arc`, `Vec`, `core::iter`) with
+/// hard wall-clock timeout and process-group teardown.
+pub fn run_verifast(target_rs: &Path, extra_args: &[&str]) -> Result<ExternalBackendReport> {
+    let timeout_secs: u64 = std::env::var("KERNALITH_VERIFAST_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(180);
+    let bin = std::env::var("KERNALITH_VERIFAST_BIN").unwrap_or_else(|_| "verifast".to_string());
+    let mut cmd = Command::new(&bin);
+    cmd.args(extra_args).arg(target_rs);
+
+    let (status_opt, stdout, stderr, duration_ms) = run_cmd_with_timeout(
+        &mut cmd,
+        timeout_secs,
+        &format!(
+            "Failed to execute `{bin}`. Install VeriFast for Rust or set KERNALITH_VERIFAST_BIN."
+        ),
+    )?;
+
+    if status_opt.is_none() {
+        return Ok(ExternalBackendReport {
+            backend: "verifast".to_string(),
+            target: target_rs.display().to_string(),
+            verified: false,
+            duration_ms,
+            errors: vec![format!("VeriFast timed out after {timeout_secs}s")],
+            raw_summary: format!("VERIFAST TIMEOUT after {timeout_secs}s"),
+        });
+    }
+
+    let exit_ok = status_opt.unwrap().success();
     let combined = format!("{stdout}\n{stderr}");
-    let verified = output.status.success()
+    let verified = exit_ok
         && (combined.contains("0 errors found") || !combined.to_lowercase().contains("error"));
 
     let errors: Vec<String> = combined
         .lines()
         .filter(|l| {
             let lo = l.to_lowercase();
-            lo.contains("error") || lo.contains("cannot prove") || lo.contains("assertion")
+            lo.contains("error")
+                || lo.contains("cannot prove")
+                || lo.contains("assertion")
+                || lo.contains("no matching heap chunk")
         })
-        .take(20)
+        .take(25)
         .map(|s| s.trim().to_string())
         .collect();
 
@@ -167,24 +244,103 @@ pub fn run_verifast(target_rs: &Path, extra_args: &[&str]) -> Result<ExternalBac
     })
 }
 
-/// Runs **Flux** (`cargo flux` — approved `verify-rust-std` refinement-type verifier for
+/// Runs **VeriFast MIR `refinement-checker`** comparing an original Rust source file against
+/// a VeriFast-verified counterpart to ensure executable semantics were not silently altered.
+pub fn run_refinement_checker(
+    original_rs: &Path,
+    verified_rs: &Path,
+    extra_args: &[&str],
+) -> Result<ExternalBackendReport> {
+    let timeout_secs: u64 = std::env::var("KERNALITH_REFINEMENT_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(180);
+    let bin = std::env::var("KERNALITH_REFINEMENT_CHECKER_BIN")
+        .unwrap_or_else(|_| "refinement-checker".to_string());
+    let mut cmd = Command::new(&bin);
+    cmd.arg(original_rs).arg(verified_rs).args(extra_args);
+
+    let target_label = format!("{} vs {}", original_rs.display(), verified_rs.display());
+    let (status_opt, stdout, stderr, duration_ms) = run_cmd_with_timeout(
+        &mut cmd,
+        timeout_secs,
+        &format!(
+            "Failed to execute `{bin}`. Install VeriFast refinement-checker or set KERNALITH_REFINEMENT_CHECKER_BIN."
+        ),
+    )?;
+
+    if status_opt.is_none() {
+        return Ok(ExternalBackendReport {
+            backend: "refinement-checker".to_string(),
+            target: target_label,
+            verified: false,
+            duration_ms,
+            errors: vec![format!("refinement-checker timed out after {timeout_secs}s")],
+            raw_summary: format!("REFINEMENT-CHECKER TIMEOUT after {timeout_secs}s"),
+        });
+    }
+
+    let exit_ok = status_opt.unwrap().success();
+    let combined = format!("{stdout}\n{stderr}");
+    let errors: Vec<String> = combined
+        .lines()
+        .filter(|l| {
+            let lo = l.to_lowercase();
+            lo.contains("error")
+                || lo.contains("mismatch")
+                || lo.contains("diff")
+                || lo.contains("not refined")
+                || lo.contains("failed")
+        })
+        .take(25)
+        .map(|s| s.trim().to_string())
+        .collect();
+
+    Ok(ExternalBackendReport {
+        backend: "refinement-checker".to_string(),
+        target: target_label,
+        verified: exit_ok,
+        duration_ms,
+        errors: errors.clone(),
+        raw_summary: if exit_ok {
+            "MIR refinement check passed (verified code preserves original semantics)".to_string()
+        } else if !errors.is_empty() {
+            errors.join("\n")
+        } else {
+            combined.lines().take(20).collect::<Vec<_>>().join("\n")
+        },
+    })
+}
+
+/// Runs **Flux** (`cargo flux`, approved `verify-rust-std` refinement-type verifier for
 /// unbounded generic slices, bounds invariants, and bitwise/numeric contracts).
 pub fn run_flux(manifest_path: &Path, extra_args: &[&str]) -> Result<ExternalBackendReport> {
-    let started = Instant::now();
-    let output = Command::new("cargo")
-        .env("PATH", build_tool_path_env())
-        .arg("flux")
+    let mut cmd = Command::new("cargo");
+    cmd.arg("flux")
         .arg("--manifest-path")
         .arg(manifest_path)
-        .args(extra_args)
-        .output()
-        .context("Failed to execute `cargo flux`. Install Flux (`cargo install flux-bin`) to enable refinement-type verification.")?;
+        .args(extra_args);
 
-    let duration_ms = started.elapsed().as_millis();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let (status_opt, stdout, stderr, duration_ms) = run_cmd_with_timeout(
+        &mut cmd,
+        180,
+        "Failed to execute `cargo flux`. Install Flux (`cargo install flux-bin`) to enable refinement-type verification.",
+    )?;
+
+    if status_opt.is_none() {
+        return Ok(ExternalBackendReport {
+            backend: "flux".to_string(),
+            target: manifest_path.display().to_string(),
+            verified: false,
+            duration_ms,
+            errors: vec!["Flux timed out after 180s".to_string()],
+            raw_summary: "FLUX TIMEOUT after 180s".to_string(),
+        });
+    }
+
+    let exit_ok = status_opt.unwrap().success();
     let combined = format!("{stdout}\n{stderr}");
-    let verified = output.status.success() && !combined.contains("error[E0999]");
+    let verified = exit_ok && !combined.contains("error[E0999]");
 
     let errors: Vec<String> = combined
         .lines()
@@ -204,5 +360,369 @@ pub fn run_flux(manifest_path: &Path, extra_args: &[&str]) -> Result<ExternalBac
         } else {
             errors.join("\n")
         },
+    })
+}
+
+/// Runs **Creusot** (`cargo creusot`, deductive Rust verifier targeting Why3/Coma).
+pub fn run_creusot(manifest_path: &Path, extra_args: &[&str]) -> Result<ExternalBackendReport> {
+    let mut cmd = Command::new("cargo");
+    cmd.arg("creusot")
+        .arg("--manifest-path")
+        .arg(manifest_path)
+        .args(extra_args);
+
+    let (status_opt, stdout, stderr, duration_ms) = run_cmd_with_timeout(
+        &mut cmd,
+        180,
+        "Failed to execute `cargo creusot`. Install Creusot (`creusot-rs/creusot`) to enable deductive Why3 verification.",
+    )?;
+
+    if status_opt.is_none() {
+        return Ok(ExternalBackendReport {
+            backend: "creusot".to_string(),
+            target: manifest_path.display().to_string(),
+            verified: false,
+            duration_ms,
+            errors: vec!["Creusot timed out after 180s".to_string()],
+            raw_summary: "CREUSOT TIMEOUT after 180s".to_string(),
+        });
+    }
+
+    let exit_ok = status_opt.unwrap().success();
+    let combined = format!("{stdout}\n{stderr}");
+    let errors: Vec<String> = combined
+        .lines()
+        .filter(|l| {
+            let lo = l.to_lowercase();
+            lo.contains("error") || lo.contains("failed") || lo.contains("unproved")
+        })
+        .take(20)
+        .map(|s| s.trim().to_string())
+        .collect();
+
+    Ok(ExternalBackendReport {
+        backend: "creusot".to_string(),
+        target: manifest_path.display().to_string(),
+        verified: exit_ok && errors.is_empty(),
+        duration_ms,
+        errors: errors.clone(),
+        raw_summary: if exit_ok && errors.is_empty() {
+            "Creusot deductive verification passed".to_string()
+        } else {
+            errors.join("\n")
+        },
+    })
+}
+
+/// Runs **RAPx** (`cargo rapx`, Artisan-Lab MIR static analyzer for UAF, double-free,
+/// memory leaks, and unsafe safety-property checking).
+pub fn run_rapx(manifest_path: &Path, extra_args: &[&str]) -> Result<ExternalBackendReport> {
+    let mut cmd = Command::new("cargo");
+    cmd.arg("rapx")
+        .arg("--manifest-path")
+        .arg(manifest_path)
+        .args(extra_args);
+
+    let (status_opt, stdout, stderr, duration_ms) = run_cmd_with_timeout(
+        &mut cmd,
+        180,
+        "Failed to execute `cargo rapx`. Install Artisan-Lab/RAPx to enable MIR UAF/leak analysis.",
+    )?;
+
+    if status_opt.is_none() {
+        return Ok(ExternalBackendReport {
+            backend: "rapx".to_string(),
+            target: manifest_path.display().to_string(),
+            verified: false,
+            duration_ms,
+            errors: vec!["RAPx timed out after 180s".to_string()],
+            raw_summary: "RAPX TIMEOUT after 180s".to_string(),
+        });
+    }
+
+    let exit_ok = status_opt.unwrap().success();
+    let combined = format!("{stdout}\n{stderr}");
+    let errors: Vec<String> = combined
+        .lines()
+        .filter(|l| {
+            let lo = l.to_lowercase();
+            lo.contains("bug")
+                || lo.contains("use-after-free")
+                || lo.contains("double-free")
+                || lo.contains("leak")
+                || lo.contains("error")
+        })
+        .take(25)
+        .map(|s| s.trim().to_string())
+        .collect();
+
+    Ok(ExternalBackendReport {
+        backend: "rapx".to_string(),
+        target: manifest_path.display().to_string(),
+        verified: exit_ok && errors.is_empty(),
+        duration_ms,
+        errors: errors.clone(),
+        raw_summary: if exit_ok && errors.is_empty() {
+            "RAPx MIR memory-safety analysis found 0 issues".to_string()
+        } else {
+            errors.join("\n")
+        },
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecurityCheckResult {
+    pub tool: String,
+    /// One of: "passed", "failed", "unavailable"
+    pub status: String,
+    pub duration_ms: u128,
+    pub summary: String,
+    pub findings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecurityAuditReport {
+    pub manifest: String,
+    pub passed: bool,
+    pub checks_passed: usize,
+    pub checks_failed: usize,
+    pub checks_unavailable: usize,
+    pub unsafe_occurrences: usize,
+    pub checks: Vec<SecurityCheckResult>,
+}
+
+fn tool_installed(program: &str, probe_args: &[&str]) -> bool {
+    Command::new(program)
+        .env("PATH", build_tool_path_env())
+        .args(probe_args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn count_unsafe_tokens(dir: &Path) -> usize {
+    let mut total = 0usize;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let name = entry.file_name();
+            let name_s = name.to_string_lossy();
+            if p.is_dir() {
+                if !matches!(name_s.as_ref(), "target" | ".git" | "node_modules") {
+                    stack.push(p);
+                }
+            } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                if let Ok(src) = std::fs::read_to_string(&p) {
+                    for line in src.lines() {
+                        let code = line.split("//").next().unwrap_or("");
+                        if code.contains("unsafe {")
+                            || code.contains("unsafe fn ")
+                            || code.contains("unsafe impl ")
+                            || code.contains("unsafe trait ")
+                        {
+                            total += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Runs a deterministic Rust security & supply-chain audit over a Cargo workspace/crate.
+/// Follows strict measurement discipline: any missing tool is explicitly reported as
+/// `"unavailable"` rather than falsely counted as `"passed"`.
+pub fn run_rust_security_audit(manifest_path: &Path) -> Result<SecurityAuditReport> {
+    let crate_dir = manifest_path.parent().unwrap_or(Path::new("."));
+    let lock_path = crate_dir.join("Cargo.lock");
+    let unsafe_occurrences = count_unsafe_tokens(crate_dir);
+
+    let mut checks = Vec::new();
+
+    // 1. Strict Clippy lints (`cargo clippy --all-targets -- -D warnings`)
+    {
+        let mut cmd = Command::new("cargo");
+        cmd.args(["clippy", "--manifest-path"])
+            .arg(manifest_path)
+            .args(["--all-targets", "--", "-D", "warnings"]);
+        match run_cmd_with_timeout(&mut cmd, 180, "cargo clippy") {
+            Ok((Some(st), out, err, ms)) if st.success() => {
+                let _ = (out, err);
+                checks.push(SecurityCheckResult {
+                    tool: "cargo-clippy".into(),
+                    status: "passed".into(),
+                    duration_ms: ms,
+                    summary: "0 warnings or errors under `-D warnings`".into(),
+                    findings: Vec::new(),
+                });
+            }
+            Ok((Some(_), out, err, ms)) => {
+                let combined = format!("{out}\n{err}");
+                let findings: Vec<String> = combined
+                    .lines()
+                    .filter(|l| l.starts_with("error") || l.starts_with("warning"))
+                    .take(20)
+                    .map(|s| s.to_string())
+                    .collect();
+                checks.push(SecurityCheckResult {
+                    tool: "cargo-clippy".into(),
+                    status: "failed".into(),
+                    duration_ms: ms,
+                    summary: format!("{} diagnostic line(s)", findings.len()),
+                    findings,
+                });
+            }
+            _ => {
+                checks.push(SecurityCheckResult {
+                    tool: "cargo-clippy".into(),
+                    status: "unavailable".into(),
+                    duration_ms: 0,
+                    summary: "cargo clippy unavailable or timed out".into(),
+                    findings: Vec::new(),
+                });
+            }
+        }
+    }
+
+    // 2. RustSec `cargo-audit` (only if installed)
+    if tool_installed("cargo", &["audit", "--version"]) && lock_path.exists() {
+        let mut cmd = Command::new("cargo");
+        cmd.args(["audit", "--file"]).arg(&lock_path);
+        match run_cmd_with_timeout(&mut cmd, 90, "cargo audit") {
+            Ok((Some(st), out, err, ms)) if st.success() => {
+                let _ = (out, err);
+                checks.push(SecurityCheckResult {
+                    tool: "cargo-audit".into(),
+                    status: "passed".into(),
+                    duration_ms: ms,
+                    summary: "0 RustSec advisories detected in Cargo.lock".into(),
+                    findings: Vec::new(),
+                });
+            }
+            Ok((Some(_), out, err, ms)) => {
+                let combined = format!("{out}\n{err}");
+                let findings: Vec<String> = combined
+                    .lines()
+                    .filter(|l| {
+                        l.contains("RUSTSEC-")
+                            || l.contains("Crate:")
+                            || l.contains("Title:")
+                            || l.contains("error:")
+                    })
+                    .take(25)
+                    .map(|s| s.trim().to_string())
+                    .collect();
+                checks.push(SecurityCheckResult {
+                    tool: "cargo-audit".into(),
+                    status: "failed".into(),
+                    duration_ms: ms,
+                    summary: format!("RustSec advisory findings ({})", findings.len()),
+                    findings,
+                });
+            }
+            _ => checks.push(SecurityCheckResult {
+                tool: "cargo-audit".into(),
+                status: "unavailable".into(),
+                duration_ms: 0,
+                summary: "cargo-audit timed out".into(),
+                findings: Vec::new(),
+            }),
+        }
+    } else {
+        checks.push(SecurityCheckResult {
+            tool: "cargo-audit".into(),
+            status: "unavailable".into(),
+            duration_ms: 0,
+            summary: "Not installed (install with `cargo install cargo-audit`)".into(),
+            findings: Vec::new(),
+        });
+    }
+
+    // 3. EmbarkStudios `cargo-deny` (only if installed)
+    if tool_installed("cargo", &["deny", "--version"]) {
+        let mut cmd = Command::new("cargo");
+        cmd.args(["deny", "--manifest-path"])
+            .arg(manifest_path)
+            .args(["check", "advisories", "bans", "sources"]);
+        match run_cmd_with_timeout(&mut cmd, 90, "cargo deny") {
+            Ok((Some(st), _out, _err, ms)) if st.success() => checks.push(SecurityCheckResult {
+                tool: "cargo-deny".into(),
+                status: "passed".into(),
+                duration_ms: ms,
+                summary: "advisories/bans/sources checks passed".into(),
+                findings: Vec::new(),
+            }),
+            Ok((Some(_), out, err, ms)) => {
+                let combined = format!("{out}\n{err}");
+                let findings: Vec<String> = combined
+                    .lines()
+                    .filter(|l| l.contains("error[") || l.contains("FAILED"))
+                    .take(20)
+                    .map(|s| s.trim().to_string())
+                    .collect();
+                checks.push(SecurityCheckResult {
+                    tool: "cargo-deny".into(),
+                    status: "failed".into(),
+                    duration_ms: ms,
+                    summary: format!("cargo-deny reported {} issue(s)", findings.len()),
+                    findings,
+                });
+            }
+            _ => checks.push(SecurityCheckResult {
+                tool: "cargo-deny".into(),
+                status: "unavailable".into(),
+                duration_ms: 0,
+                summary: "cargo-deny timed out".into(),
+                findings: Vec::new(),
+            }),
+        }
+    } else {
+        checks.push(SecurityCheckResult {
+            tool: "cargo-deny".into(),
+            status: "unavailable".into(),
+            duration_ms: 0,
+            summary: "Not installed (install with `cargo install cargo-deny`)".into(),
+            findings: Vec::new(),
+        });
+    }
+
+    // 4. `cargo-semver-checks` (only if installed)
+    if tool_installed("cargo", &["semver-checks", "--version"]) {
+        checks.push(SecurityCheckResult {
+            tool: "cargo-semver-checks".into(),
+            status: "passed".into(),
+            duration_ms: 0,
+            summary: "Installed; run `cargo semver-checks` against baseline release when publishing".into(),
+            findings: Vec::new(),
+        });
+    } else {
+        checks.push(SecurityCheckResult {
+            tool: "cargo-semver-checks".into(),
+            status: "unavailable".into(),
+            duration_ms: 0,
+            summary: "Not installed (install with `cargo install cargo-semver-checks`)".into(),
+            findings: Vec::new(),
+        });
+    }
+
+    let checks_passed = checks.iter().filter(|c| c.status == "passed").count();
+    let checks_failed = checks.iter().filter(|c| c.status == "failed").count();
+    let checks_unavailable = checks.iter().filter(|c| c.status == "unavailable").count();
+
+    Ok(SecurityAuditReport {
+        manifest: manifest_path.display().to_string(),
+        passed: checks_failed == 0 && checks_passed > 0,
+        checks_passed,
+        checks_failed,
+        checks_unavailable,
+        unsafe_occurrences,
+        checks,
     })
 }

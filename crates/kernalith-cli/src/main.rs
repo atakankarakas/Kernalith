@@ -2,21 +2,26 @@ mod cert;
 mod mcp;
 
 use anyhow::{bail, Context, Result};
-use cert::{default_signing_key_path, sha256_hex, sign_certificate, verify_certificate};
+use cert::{
+    default_signing_key_path, sha256_hex, sign_certificate, sign_dsse_in_toto, verify_certificate,
+};
 use clap::{Parser, Subcommand};
 use kernalith_ast::{
     audit_source, audit_spec_preservation, audit_verus_candidate_delta,
-    audit_verus_spec_preservation, slice_function, slice_workspace_function, GatePolicy,
+    audit_verus_spec_preservation, build_repo_map, slice_function, slice_workspace_function,
+    GatePolicy,
 };
 use kernalith_mutate::{generate_mutants, generate_verus_exec_mutants};
 use kernalith_search::{
     build_cegis_prompt, build_verus_cegis_prompt, compute_spec_fingerprint,
-    crossover_verus_candidates, run_tier0_verus_parallel, LlmClient, LlmConfig, ProofMemory,
+    crossover_verus_candidates, diagnose_kani_repair_hints, diagnose_verifast_repair_hints,
+    diagnose_verus_repair_hints, run_tier0_verus_parallel, LlmClient, LlmConfig, ProofMemory,
     ProofSearchTree, ProofTactic, SearchConfig, VerifiedTrajectory, VstdIndex,
 };
 use kernalith_verifier::{
-    cache::CachedOutcome, run_flux, run_kani, run_kani_verify_std, run_miri_prefilter,
-    run_verifast, run_verus, run_verus_with_opts, KaniStatus, ProofCache,
+    cache::CachedOutcome, run_creusot, run_flux, run_kani, run_kani_verify_std,
+    run_miri_prefilter, run_rapx, run_refinement_checker, run_rust_security_audit, run_verifast,
+    run_verus, run_verus_with_opts, KaniStatus, ProofCache,
 };
 use rayon::prelude::*;
 use std::fs;
@@ -27,7 +32,7 @@ use std::process::Command;
 #[command(
     name = "kernalith",
     version,
-    about = "Kernalith V2.0 — Autonomous Formal Verification Engine & Cryptographic Proof Gate for Critical Rust Systems"
+    about = "Kernalith V3.0: Multi-Backend Formal Verification Engine, Security Audit & Cryptographic Proof Gate for Rust"
 )]
 struct Cli {
     /// Emit machine-readable JSON output
@@ -142,6 +147,60 @@ enum Commands {
         manifest_path: PathBuf,
     },
 
+    /// Run VeriFast MIR `refinement-checker` to prove verified Rust code refines original semantics
+    RefinementCheck {
+        /// Original Rust source file
+        #[arg(long)]
+        original: PathBuf,
+        /// Verified Rust source file
+        #[arg(long)]
+        verified: PathBuf,
+    },
+
+    /// Run Creusot deductive Rust verifier (`cargo creusot`)
+    VerifyCreusot {
+        /// Path to Cargo.toml
+        #[arg(long)]
+        manifest_path: PathBuf,
+    },
+
+    /// Run Artisan-Lab RAPx MIR unsafe/UAF/leak static analyzer (`cargo rapx`)
+    VerifyRapx {
+        /// Path to Cargo.toml
+        #[arg(long)]
+        manifest_path: PathBuf,
+    },
+
+    /// Build an Aider-inspired PageRank architectural symbol map of a Rust workspace
+    RepoMap {
+        /// Directory containing Rust sources (defaults to `.`)
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// Maximum number of top-ranked files to include
+        #[arg(long, default_value_t = 20)]
+        max_files: usize,
+        /// Maximum characters in compact text output
+        #[arg(long, default_value_t = 12000)]
+        max_chars: usize,
+    },
+
+    /// Translate raw Verus, VeriFast, or Kani errors into AutoVerus/VeruSAGE repair hints
+    Diagnose {
+        /// Target verifier backend (`verus`, `verifast`, or `kani`)
+        #[arg(long, default_value = "verus")]
+        backend: String,
+        /// Raw diagnostic text from the verifier
+        #[arg(long)]
+        diagnostic: String,
+    },
+
+    /// Run Rust supply-chain & static analysis security audit (clippy, cargo-audit, cargo-deny, unsafe count)
+    SecurityAudit {
+        /// Path to Cargo.toml
+        #[arg(long, default_value = "Cargo.toml")]
+        manifest_path: PathBuf,
+    },
+
     /// Build or query the zero-leakage official Verus `vstd` BM25 Lemma Index
     IndexVstd {
         /// Path to Verus `source/vstd` directory (defaults to `data/verus-vstd/source/vstd`)
@@ -247,14 +306,17 @@ enum Commands {
         /// Optional Ed25519 signing key path (defaults to `.kernalith/signing.key`)
         #[arg(long)]
         signing_key: Option<PathBuf>,
+        /// Emit standard in-toto v1 Statement wrapped in a DSSE Envelope instead of v2 schema
+        #[arg(long)]
+        dsse: bool,
         /// Output JSON certificate path
         #[arg(long, default_value = ".kernalith/certificate.json")]
         out: PathBuf,
     },
 
-    /// Cryptographically verify an Ed25519-signed Kernalith v2 Proof-Carrying Certificate
+    /// Cryptographically verify an Ed25519-signed Kernalith v2 Certificate or in-toto v1 DSSE Envelope
     VerifyCert {
-        /// Path to the `.cert.json` certificate
+        /// Path to the `.cert.json` or `.intoto.jsonl` certificate
         #[arg(long)]
         cert: PathBuf,
         /// Optional source `.rs` file to verify live SHA-256 hash binding
@@ -265,7 +327,7 @@ enum Commands {
         pubkey: Option<String>,
     },
 
-    /// Start Kernalith's JSON-RPC 2.0 MCP Proof Gate stdio server (8 tools)
+    /// Start Kernalith's JSON-RPC 2.0 MCP Proof Gate stdio server (14 tools)
     Mcp,
 }
 
@@ -317,7 +379,13 @@ fn cmd_doctor(json_out: bool) -> Result<()> {
         ("z3", check_tool("z3", &["--version"])),
         ("miri", check_tool("cargo", &["+nightly", "miri", "--version"])),
         ("verifast", check_tool("verifast", &["-version"])),
+        ("ref-chk", check_tool("refinement-checker", &["--version"])),
         ("flux", check_tool("cargo", &["flux", "--version"])),
+        ("creusot", check_tool("cargo", &["creusot", "--version"])),
+        ("rapx", check_tool("cargo", &["rapx", "--version"])),
+        ("audit", check_tool("cargo", &["audit", "--version"])),
+        ("deny", check_tool("cargo", &["deny", "--version"])),
+        ("mutants", check_tool("cargo", &["mutants", "--version"])),
         ("ollama", check_tool("ollama", &["--version"])),
         (
             "vstd-idx",
@@ -342,7 +410,7 @@ fn cmd_doctor(json_out: bool) -> Result<()> {
         return Ok(());
     }
 
-    println!("Kernalith V2.0 Environment Doctor (Multi-Backend / Local-First)\n");
+    println!("Kernalith V3.0 Environment Doctor (Multi-Backend / Supply-Chain / Local-First)\n");
     for (name, (ok, info)) in checks {
         let icon = if ok { "[OK]  " } else { "[MISS]" };
         println!("  {icon} {name:<9} -> {info}");
@@ -1663,15 +1731,28 @@ fn cmd_bench_verus(
     Ok(())
 }
 
-fn cmd_certify(
-    file: &Path,
-    manifest_path: Option<&Path>,
-    harness: Option<&str>,
-    target_fn: Option<&str>,
-    signing_key: Option<&Path>,
-    out_path: &Path,
+struct CertifyOpts<'a> {
+    file: &'a Path,
+    manifest_path: Option<&'a Path>,
+    harness: Option<&'a str>,
+    target_fn: Option<&'a str>,
+    signing_key: Option<&'a Path>,
+    dsse: bool,
+    out_path: &'a Path,
     json_out: bool,
-) -> Result<()> {
+}
+
+fn cmd_certify(opts: CertifyOpts<'_>) -> Result<()> {
+    let CertifyOpts {
+        file,
+        manifest_path,
+        harness,
+        target_fn,
+        signing_key,
+        dsse,
+        out_path,
+        json_out,
+    } = opts;
     let src = fs::read_to_string(file)
         .with_context(|| format!("Failed to read {}", file.display()))?;
     let source_sha256 = sha256_hex(&src);
@@ -1773,29 +1854,155 @@ fn cmd_certify(
     let key_path = signing_key
         .map(|p| p.to_path_buf())
         .unwrap_or_else(default_signing_key_path);
-    let signed = sign_certificate(payload, &key_path)?;
-    let cert_str = serde_json::to_string_pretty(&signed)?;
+    let ok = payload["certified"].as_bool().unwrap_or(false);
 
     if let Some(parent) = out_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(out_path, &cert_str)?;
 
-    let ok = signed.payload["certified"].as_bool().unwrap_or(false);
-    if json_out {
-        println!("{cert_str}");
+    if dsse {
+        let env = sign_dsse_in_toto(payload, &key_path)?;
+        let cert_str = serde_json::to_string_pretty(&env)?;
+        fs::write(out_path, &cert_str)?;
+        if json_out {
+            println!("{cert_str}");
+        } else {
+            println!(
+                "Kernalith in-toto v1 DSSE Attestation -> {} ({})",
+                if ok { "CERTIFIED" } else { "REJECTED" },
+                out_path.display()
+            );
+            println!("  payloadType:    {}", env.payload_type);
+            println!("  source_sha256:  {}", source_sha256);
+            if let Some(sig) = env.signatures.first() {
+                println!("  keyid:          {}", sig.keyid);
+            }
+        }
     } else {
-        println!(
-            "Kernalith Ed25519 Signed Proof Certificate -> {} ({})",
-            if ok { "CERTIFIED" } else { "REJECTED" },
-            out_path.display()
-        );
-        println!("  source_sha256:  {}", source_sha256);
-        println!("  payload_sha256: {}", signed.attestation.payload_sha256);
-        println!("  ed25519_pubkey: {}", signed.attestation.public_key_hex);
+        let signed = sign_certificate(payload, &key_path)?;
+        let cert_str = serde_json::to_string_pretty(&signed)?;
+        fs::write(out_path, &cert_str)?;
+        if json_out {
+            println!("{cert_str}");
+        } else {
+            println!(
+                "Kernalith Ed25519 Signed Proof Certificate -> {} ({})",
+                if ok { "CERTIFIED" } else { "REJECTED" },
+                out_path.display()
+            );
+            println!("  source_sha256:  {}", source_sha256);
+            println!("  payload_sha256: {}", signed.attestation.payload_sha256);
+            println!("  ed25519_pubkey: {}", signed.attestation.public_key_hex);
+        }
     }
 
     if !ok {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn cmd_repo_map(dir: &Path, max_files: usize, max_chars: usize, json_out: bool) -> Result<()> {
+    let report = build_repo_map(dir, max_files, max_chars)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Kernalith PageRank RepoMap ({} files scanned, {} symbols)\n\n{}",
+            report.files_scanned, report.total_symbols, report.map_text
+        );
+    }
+    Ok(())
+}
+
+fn cmd_refinement_check(original: &Path, verified: &Path, json_out: bool) -> Result<()> {
+    let report = run_refinement_checker(original, verified, &[])?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "VeriFast refinement-checker -> {} ({}ms)\n{}",
+            if report.verified { "PASS" } else { "FAIL" },
+            report.duration_ms,
+            report.raw_summary
+        );
+    }
+    if !report.verified {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn cmd_diagnose(backend: &str, diagnostic: &str, json_out: bool) -> Result<()> {
+    let hints = match backend {
+        "verus" => diagnose_verus_repair_hints(diagnostic),
+        "verifast" => diagnose_verifast_repair_hints(diagnostic),
+        "kani" => diagnose_kani_repair_hints(diagnostic),
+        other => bail!("Unsupported backend `{other}` (use verus, verifast, or kani)"),
+    };
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "backend": backend,
+                "hint_count": hints.len(),
+                "hints": hints,
+            }))?
+        );
+    } else if hints.is_empty() {
+        println!("No specialized repair hints matched for backend `{backend}`.");
+    } else {
+        println!("Kernalith Repair Advisor ({backend}):");
+        for (i, h) in hints.iter().enumerate() {
+            println!("  {}. {h}", i + 1);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_security_audit(manifest_path: &Path, json_out: bool) -> Result<()> {
+    let report = run_rust_security_audit(manifest_path)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Kernalith Rust Security Audit ({}) -> {}",
+            report.manifest,
+            if report.passed { "PASS" } else { "FAIL" }
+        );
+        println!(
+            "  passed: {} | failed: {} | unavailable: {} | unsafe occurrences: {}",
+            report.checks_passed,
+            report.checks_failed,
+            report.checks_unavailable,
+            report.unsafe_occurrences
+        );
+        for c in &report.checks {
+            println!("  [{:<11}] {:<20} ({}ms) {}", c.status, c.tool, c.duration_ms, c.summary);
+        }
+    }
+    if !report.passed {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn cmd_external_cargo_backend(
+    label: &str,
+    report: kernalith_verifier::ExternalBackendReport,
+    json_out: bool,
+) -> Result<()> {
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "{label} -> {} ({}ms)\n{}",
+            if report.verified { "VERIFIED" } else { "FAILED" },
+            report.duration_ms,
+            report.raw_summary
+        );
+    }
+    if !report.verified {
         std::process::exit(1);
     }
     Ok(())
@@ -1882,6 +2089,27 @@ fn main() -> Result<()> {
         Commands::VerifyStd { std_path, harness } => cmd_verify_std(&std_path, &harness, cli.json),
         Commands::VerifyVerifast { file } => cmd_verify_verifast(&file, cli.json),
         Commands::VerifyFlux { manifest_path } => cmd_verify_flux(&manifest_path, cli.json),
+        Commands::RefinementCheck { original, verified } => {
+            cmd_refinement_check(&original, &verified, cli.json)
+        }
+        Commands::VerifyCreusot { manifest_path } => {
+            let rep = run_creusot(&manifest_path, &[])?;
+            cmd_external_cargo_backend("Creusot", rep, cli.json)
+        }
+        Commands::VerifyRapx { manifest_path } => {
+            let rep = run_rapx(&manifest_path, &[])?;
+            cmd_external_cargo_backend("RAPx", rep, cli.json)
+        }
+        Commands::RepoMap {
+            dir,
+            max_files,
+            max_chars,
+        } => cmd_repo_map(&dir, max_files, max_chars, cli.json),
+        Commands::Diagnose {
+            backend,
+            diagnostic,
+        } => cmd_diagnose(&backend, &diagnostic, cli.json),
+        Commands::SecurityAudit { manifest_path } => cmd_security_audit(&manifest_path, cli.json),
         Commands::IndexVstd {
             vstd_dir,
             query,
@@ -1928,16 +2156,18 @@ fn main() -> Result<()> {
             harness,
             target_fn,
             signing_key,
+            dsse,
             out,
-        } => cmd_certify(
-            &file,
-            manifest_path.as_deref(),
-            harness.as_deref(),
-            target_fn.as_deref(),
-            signing_key.as_deref(),
-            &out,
-            cli.json,
-        ),
+        } => cmd_certify(CertifyOpts {
+            file: &file,
+            manifest_path: manifest_path.as_deref(),
+            harness: harness.as_deref(),
+            target_fn: target_fn.as_deref(),
+            signing_key: signing_key.as_deref(),
+            dsse,
+            out_path: &out,
+            json_out: cli.json,
+        }),
         Commands::VerifyCert { cert, file, pubkey } => {
             cmd_verify_cert(&cert, file.as_deref(), pubkey.as_deref(), cli.json)
         }

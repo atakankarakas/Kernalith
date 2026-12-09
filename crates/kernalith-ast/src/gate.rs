@@ -447,6 +447,15 @@ pub fn audit_source(source: &str, policy: &GatePolicy) -> Result<GateReport> {
                 }
             }
         }
+        // Rule KRN-108 (VeruSAGE syntax pre-checker): catch LLM Lean/Dafny hallucinations before spawning Verus
+        auditor.violations.extend(check_verus_invalid_syntax(source));
+    }
+
+    // VeriFast separation-logic ghost annotation audit (KRN-201..KRN-206)
+    if source.contains("//@") || source.contains("/*@") || source.contains("verifast::") {
+        let vf_viols = audit_verifast_annotations(source);
+        auditor.harnesses_checked += 1;
+        auditor.violations.extend(vf_viols);
     }
 
     let has_errors = auditor
@@ -459,6 +468,217 @@ pub fn audit_source(source: &str, policy: &GatePolicy) -> Result<GateReport> {
         harnesses_checked: auditor.harnesses_checked,
         violations: auditor.violations,
     })
+}
+
+/// Checks Verus source for known LLM-hallucinated invalid syntax patterns (inspired by
+/// Microsoft Research VeruSAGE `verus_syntax_patterns.py`): `fix x;`, `intro x;`,
+/// `choose x: T ensuring`, `choose x: T such that`, and `reveal opaque spec fn ...;`.
+pub fn check_verus_invalid_syntax(source: &str) -> Vec<GateViolation> {
+    let mut violations = Vec::new();
+    let patterns: &[(&str, &str)] = &[
+        (
+            r"(?m)^\s*fix\s+\w+(\s*:\s*[^;]+)?;",
+            "Invalid Verus syntax `fix ...;`: Verus has no `fix` statement. In `assert forall |x| ... by { ... }`, `x` is already in scope.",
+        ),
+        (
+            r"(?m)^\s*intro\s+\w+(\s*:\s*[^;]+)?;",
+            "Invalid Verus syntax `intro ...;`: Verus has no `intro` statement. Quantified variables in `assert forall |x| ... by { ... }` are already bound.",
+        ),
+        (
+            r"choose\s+\w+\s*:\s*\w+\s+ensuring",
+            "Invalid Verus syntax `choose X: T ensuring ...`: use closure form `let x = choose|x: T| condition;` instead.",
+        ),
+        (
+            r"choose\s+\w+\s*:\s*\w+\s+such\s+that",
+            "Invalid Verus syntax `choose X: T such that ...`: use `let x = choose|x: T| condition;` instead.",
+        ),
+        (
+            r"(?m)\breveal\s+(?:opaque\s+)?(?:spec\s+fn\s+)?[A-Za-z_][A-Za-z0-9_:]*\s*;",
+            "Invalid Verus syntax `reveal Name;`: use parenthesized form `reveal(FunctionName);` or `reveal_with_fuel(FunctionName, n);`.",
+        ),
+    ];
+
+    for (pat, msg) in patterns {
+        if let Ok(re) = regex::Regex::new(pat) {
+            if let Some(m) = re.find(source) {
+                let line_no = source[..m.start()].lines().count() + 1;
+                violations.push(GateViolation {
+                    rule_id: "KRN-108".into(),
+                    severity: Severity::Error,
+                    function: format!("<verus!:L{line_no}>"),
+                    message: (*msg).to_string(),
+                });
+            }
+        }
+    }
+    violations
+}
+
+#[derive(Debug)]
+struct GhostSpan {
+    start_line: usize,
+    end_byte: usize,
+    body: String,
+}
+
+fn extract_verifast_ghost_spans(source: &str) -> Vec<GhostSpan> {
+    let mut spans = Vec::new();
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    let mut line = 1usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        // Single-line VeriFast annotation: `//@ ...`
+        if i + 2 < bytes.len() && &bytes[i..i + 3] == b"//@" {
+            let start_line = line;
+            let content_start = i + 3;
+            let mut j = content_start;
+            while j < bytes.len() && bytes[j] != b'\n' {
+                j += 1;
+            }
+            spans.push(GhostSpan {
+                start_line,
+                end_byte: j,
+                body: source[content_start..j].to_string(),
+            });
+            i = j;
+            continue;
+        }
+        // Multi-line VeriFast annotation: `/*@ ... @*/`
+        if i + 2 < bytes.len() && &bytes[i..i + 3] == b"/*@" {
+            let start_line = line;
+            let content_start = i + 3;
+            let mut j = content_start;
+            while j + 2 < bytes.len() {
+                if bytes[j] == b'\n' {
+                    line += 1;
+                }
+                if &bytes[j..j + 3] == b"@*/" {
+                    break;
+                }
+                j += 1;
+            }
+            let end_content = j.min(bytes.len());
+            let end_byte = (j + 3).min(bytes.len());
+            spans.push(GhostSpan {
+                start_line,
+                end_byte,
+                body: source[content_start..end_content].to_string(),
+            });
+            i = end_byte;
+            continue;
+        }
+        i += 1;
+    }
+    spans
+}
+
+/// Audits VeriFast for Rust separation-logic ghost annotations (`//@` and `/*@ ... @*/`)
+/// for proof cheats and soundness hazards (`KRN-201` through `KRN-206`).
+pub fn audit_verifast_annotations(source: &str) -> Vec<GateViolation> {
+    let mut violations = Vec::new();
+    let spans = extract_verifast_ghost_spans(source);
+
+    let re_assume = regex::Regex::new(r"\bassume\s*\(").unwrap();
+    let re_admit = regex::Regex::new(r"\b(admit|lem_admit)\s*(\(|;)").unwrap();
+    let re_req_false = regex::Regex::new(r"\breq\s+false\s*;").unwrap();
+    let re_trusted_attr = regex::Regex::new(r"#\s*\[\s*verifast::trusted\s*\]").unwrap();
+    let re_trusted_ghost = regex::Regex::new(r"\btrusted\b").unwrap();
+    let re_bodyless_lemma =
+        regex::Regex::new(r"(?s)\blemma(?:_auto)?\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*req\b.*?\bens\b[^;{]*;\s*(?:$|lemma|pred|fix|inductive)").unwrap();
+
+    if let Some(m) = re_trusted_attr.find(source) {
+        let line_no = source[..m.start()].lines().count() + 1;
+        violations.push(GateViolation {
+            rule_id: "KRN-206".into(),
+            severity: Severity::Error,
+            function: format!("<verifast:L{line_no}>"),
+            message: "Forbidden `#[verifast::trusted]` bypass attribute detected.".into(),
+        });
+    }
+
+    for span in &spans {
+        let ctx_tag = format!("<verifast:L{}>", span.start_line);
+        let tail = &source[span.end_byte..source.len().min(span.end_byte + 240)];
+        let next_sig_line = tail
+            .lines()
+            .map(|l| l.trim())
+            .find(|l| !l.is_empty() && !l.starts_with("//@") && !l.starts_with("#["))
+            .unwrap_or("");
+
+        if re_assume.is_match(&span.body) {
+            violations.push(GateViolation {
+                rule_id: "KRN-201".into(),
+                severity: Severity::Error,
+                function: ctx_tag.clone(),
+                message: "Forbidden `assume(...)` inside VeriFast ghost annotation. Prove the fact or state it in `req`.".into(),
+            });
+        }
+
+        if re_admit.is_match(&span.body) {
+            violations.push(GateViolation {
+                rule_id: "KRN-202".into(),
+                severity: Severity::Error,
+                function: ctx_tag.clone(),
+                message: "Forbidden `admit` inside VeriFast ghost annotation.".into(),
+            });
+        }
+
+        if re_req_false.is_match(&span.body) && !next_sig_line.contains("-> !") {
+            violations.push(GateViolation {
+                rule_id: "KRN-203".into(),
+                severity: Severity::Error,
+                function: ctx_tag.clone(),
+                message: "Vacuous VeriFast precondition `req false;` on non-diverging function.".into(),
+            });
+        }
+
+        for cap in re_bodyless_lemma.captures_iter(&span.body) {
+            let lemma_name = cap.get(1).map(|m| m.as_str()).unwrap_or("unknown");
+            violations.push(GateViolation {
+                rule_id: "KRN-204".into(),
+                severity: Severity::Error,
+                function: lemma_name.to_string(),
+                message: format!(
+                    "Unproven bodyless VeriFast axiom lemma `{lemma_name}` detected. Provide a checked `{{ ... }}` proof body."
+                ),
+            });
+        }
+
+        // Check `unsafe fn` contracts missing `on_unwind_ens` (warning)
+        if next_sig_line.contains("unsafe fn ")
+            && span.body.contains("req ")
+            && span.body.contains("ens ")
+            && !span.body.contains("on_unwind_ens")
+            && !span.body.contains("nonghost_callers_only")
+        {
+            violations.push(GateViolation {
+                rule_id: "KRN-205".into(),
+                severity: Severity::Warning,
+                function: ctx_tag.clone(),
+                message: "VeriFast contract on `unsafe fn` omits `on_unwind_ens` clause; verify unwind safety explicitly.".into(),
+            });
+        }
+
+        if re_trusted_ghost.is_match(&span.body)
+            && !span.body.contains("untrusted")
+            && span.body.trim().starts_with("trusted")
+        {
+            violations.push(GateViolation {
+                rule_id: "KRN-206".into(),
+                severity: Severity::Error,
+                function: ctx_tag,
+                message: "Forbidden `trusted` VeriFast ghost directive detected.".into(),
+            });
+        }
+    }
+
+    violations
 }
 
 fn fallback_scan_verus_cheats(
@@ -916,5 +1136,77 @@ verus! {
 
         let delta_ext = audit_verus_candidate_delta(orig, cheat_new_ext, &GatePolicy::default()).unwrap();
         assert!(delta_ext.iter().any(|v| v.rule_id == "KRN-103"));
+    }
+
+    #[test]
+    fn catches_verifast_cheats_and_accepts_clean_verifast_proof() {
+        let bad_vf = r#"
+/*@
+lemma cheat_axiom(x: i32)
+    req x > 0;
+    ens false;
+@*/
+/*@
+req false;
+ens true;
+@*/
+pub unsafe fn sneaky_vf(p: *mut u8) {
+    //@ assume(false);
+    /*@ admit(); @*/
+    *p = 1;
+}
+"#;
+        let report = audit_source(bad_vf, &GatePolicy::default()).unwrap();
+        assert!(!report.passed);
+        let ids: Vec<&str> = report.violations.iter().map(|v| v.rule_id.as_str()).collect();
+        assert!(ids.contains(&"KRN-201"), "missed VeriFast assume: {ids:?}");
+        assert!(ids.contains(&"KRN-202"), "missed VeriFast admit: {ids:?}");
+        assert!(ids.contains(&"KRN-203"), "missed VeriFast req false: {ids:?}");
+        assert!(ids.contains(&"KRN-204"), "missed VeriFast bodyless axiom lemma: {ids:?}");
+        assert!(ids.contains(&"KRN-205"), "missed missing on_unwind_ens warning: {ids:?}");
+
+        let clean_vf = r#"
+/*@
+lemma proven_helper(x: i32)
+    req x > 0;
+    ens x >= 1;
+{
+    assert x >= 1;
+}
+@*/
+/*@
+req *p |-> _;
+ens *p |-> 1u8;
+on_unwind_ens false;
+@*/
+pub unsafe fn clean_write(p: *mut u8) {
+    *p = 1;
+}
+"#;
+        let clean_rep = audit_source(clean_vf, &GatePolicy::default()).unwrap();
+        assert!(
+            clean_rep.passed && clean_rep.violations.is_empty(),
+            "clean VeriFast proof should pass with 0 violations, got: {:?}",
+            clean_rep.violations
+        );
+    }
+
+    #[test]
+    fn catches_verusage_invalid_verus_syntax_hallucinations() {
+        let hallucinated = r#"
+verus! {
+    proof fn bad_syntax(s: Set<int>) {
+        assert forall |x: int| s.contains(x) by {
+            fix x;
+            intro y;
+        };
+        reveal opaque spec fn helper_fn;
+    }
+}
+"#;
+        let rep = audit_source(hallucinated, &GatePolicy::default()).unwrap();
+        assert!(!rep.passed);
+        let k108 = rep.violations.iter().filter(|v| v.rule_id == "KRN-108").count();
+        assert!(k108 >= 3, "expected >=3 KRN-108 syntax errors, got {k108}: {:?}", rep.violations);
     }
 }
