@@ -268,7 +268,12 @@ pub fn parse_verus_output(
             Some(VerusFailureClass::Z3QuantifierTimeout)
         } else if lower.contains("could not automatically infer triggers") {
             Some(VerusFailureClass::TriggerInferenceError)
-        } else if lower.contains("mode") || (lower.contains("ghost") && lower.contains("error")) {
+        } else if lower.contains("cannot call function with mode")
+            || lower.contains("mode mismatch")
+            || lower.contains("expression has mode")
+            || lower.contains("cannot be read in mode")
+            || (lower.contains("ghost") && lower.contains("error"))
+        {
             Some(VerusFailureClass::GhostBorrowError)
         } else if lower.starts_with("error[e") {
             Some(VerusFailureClass::SyntaxOrTypeError)

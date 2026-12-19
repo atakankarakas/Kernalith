@@ -172,13 +172,17 @@ pub fn parse_kani_output(
         let description = cap[3].trim().to_string();
         let location = cap.get(4).map(|m| m.as_str().trim().to_string());
 
-        let is_cover = description.to_lowercase().contains("cover")
-            || check_name.to_lowercase().contains("cover");
+        let desc_lower = description.to_lowercase();
+        let name_lower = check_name.to_lowercase();
+        let is_cover = name_lower.contains(".cover.")
+            || desc_lower.starts_with("cover property")
+            || desc_lower.starts_with("cover:")
+            || matches!(status.as_str(), "SATISFIED" | "UNSATISFIABLE");
 
         if is_cover {
             if status == "SATISFIED" {
                 satisfied_covers += 1;
-            } else if status == "UNSATISFIABLE" || status == "UNREACHABLE" {
+            } else if status == "UNSATISFIABLE" || status == "UNREACHABLE" || status == "FAILURE" {
                 unreachable_covers += 1;
                 failures.push(KaniFailure {
                     check_name,
@@ -195,6 +199,26 @@ pub fn parse_kani_output(
                 description,
                 location,
             });
+        }
+    }
+
+    // Fallback for `--output-format=terse` summary lines when full `Check N:` blocks are absent
+    if total_checks == 0 {
+        if let Ok(terse_checks_re) = Regex::new(r"\*\*\s+(\d+)\s+of\s+(\d+)\s+failed") {
+            if let Some(cap) = terse_checks_re.captures(combined) {
+                failed_checks = cap[1].parse().unwrap_or(0);
+                total_checks = cap[2].parse().unwrap_or(0);
+            }
+        }
+        if let Ok(terse_cover_re) =
+            Regex::new(r"\*\*\s+(\d+)\s+of\s+(\d+)\s+cover properties satisfied")
+        {
+            if let Some(cap) = terse_cover_re.captures(combined) {
+                let sat: usize = cap[1].parse().unwrap_or(0);
+                let tot: usize = cap[2].parse().unwrap_or(0);
+                satisfied_covers = sat;
+                unreachable_covers = tot.saturating_sub(sat);
+            }
         }
     }
 
@@ -293,5 +317,39 @@ VERIFICATION:- SUCCESSFUL
         let report = parse_kani_output("sneaky", sample, true, 120);
         assert_eq!(report.status, KaniStatus::VacuousCoverUnreachable);
         assert_eq!(report.unreachable_covers, 1);
+    }
+
+    #[test]
+    fn does_not_misclassify_failed_assertion_mentioning_recover_as_cover() {
+        let sample = r#"
+RESULTS:
+Check 1: discover_node.assertion.1
+         - Status: FAILURE
+         - Description: "assertion failed: recover_val == expected"
+         - Location: src/lib.rs:88:9
+
+VERIFICATION:- FAILED
+"#;
+        let report = parse_kani_output("discover_node", sample, false, 45);
+        assert_eq!(report.status, KaniStatus::Failed);
+        assert_eq!(report.failed_checks, 1);
+        assert_eq!(report.unreachable_covers, 0);
+        assert_eq!(report.failures.len(), 1);
+    }
+
+    #[test]
+    fn parses_terse_kani_output_with_unsatisfied_cover() {
+        let sample = r#"
+VERIFICATION RESULT:
+ ** 0 of 12 failed
+ ** 1 of 3 cover properties satisfied
+
+VERIFICATION:- SUCCESSFUL
+"#;
+        let report = parse_kani_output("terse_harness", sample, true, 30);
+        assert_eq!(report.total_checks, 12);
+        assert_eq!(report.satisfied_covers, 1);
+        assert_eq!(report.unreachable_covers, 2);
+        assert_eq!(report.status, KaniStatus::VacuousCoverUnreachable);
     }
 }

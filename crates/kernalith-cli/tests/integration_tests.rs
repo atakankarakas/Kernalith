@@ -465,3 +465,100 @@ fn cli_gate_verifast_dir_pinning_and_anti_tampering() {
         );
     }
 }
+
+#[test]
+fn mcp_stdio_exercises_v3_tools_and_verifast_dir_gate() {
+    let ring_file = workspace_root().join("examples/ring_buffer/src/lib.rs");
+    let crates_dir = workspace_root().join("crates");
+    let tmp = tempfile::tempdir().unwrap();
+    let vdir = tmp.path().join("verified");
+    std::fs::create_dir_all(&vdir).unwrap();
+    std::fs::write(
+        vdir.join("std_extra.rsspec"),
+        "/*@ lem ax(); req true; ens true; @*/\n",
+    )
+    .unwrap();
+    std::fs::write(
+        vdir.join("lib.rs"),
+        "/*@\nlem ok()\n    req true;\n    ens true;\n{\n}\n@*/\npub fn f() {}\n",
+    )
+    .unwrap();
+
+    let mut child = Command::new(kernalith_bin())
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn kernalith mcp");
+
+    {
+        let stdin = child.stdin.as_mut().expect("stdin");
+        let requests = [
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "kernalith_slice",
+                    "arguments": { "file": ring_file.to_str().unwrap(), "target_fn": "push" }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "kernalith_repo_map",
+                    "arguments": { "dir": crates_dir.to_str().unwrap(), "max_files": 5 }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "kernalith_diagnose_repair",
+                    "arguments": { "backend": "verifast", "diagnostic": "No matching heap chunk" }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "kernalith_mutate",
+                    "arguments": { "file": ring_file.to_str().unwrap(), "target_fn": "push", "max_mutants": 3 }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {
+                    "name": "kernalith_gate",
+                    "arguments": { "file": vdir.to_str().unwrap() }
+                }
+            }),
+        ];
+        for r in requests {
+            writeln!(stdin, "{r}").unwrap();
+        }
+    }
+
+    let output = child.wait_with_output().expect("mcp wait_with_output");
+    assert!(
+        output.status.success(),
+        "mcp failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 5, "expected 5 JSON-RPC responses, got: {stdout}");
+
+    for (idx, line) in lines.iter().enumerate() {
+        let resp: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(
+            resp["result"]["isError"], false,
+            "MCP tool call #{} errored: {resp}",
+            idx + 1
+        );
+    }
+
+    let gate_resp: Value = serde_json::from_str(lines[4]).unwrap();
+    let gate_payload: Value =
+        serde_json::from_str(gate_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(gate_payload["passed"], true);
+    assert_eq!(gate_payload["rs_files_audited"], 1);
+    assert_eq!(gate_payload["word_counts"]["lem"], 1);
+}

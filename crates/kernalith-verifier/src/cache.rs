@@ -62,7 +62,39 @@ impl ProofCache {
     pub fn put(&mut self, entry: CachedOutcome) -> Result<()> {
         self.data.entries.insert(entry.hash.clone(), entry);
         let serialized = serde_json::to_string_pretty(&self.data)?;
-        fs::write(&self.path, serialized).context("Failed to persist proof cache")?;
+        let tmp_path = self.path.with_extension(format!("json.tmp.{}", std::process::id()));
+        fs::write(&tmp_path, serialized).context("Failed to write temporary proof cache")?;
+        fs::rename(&tmp_path, &self.path).context("Failed to atomically persist proof cache")?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_roundtrip_and_flag_sensitive_hashing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let h1 = ProofCache::compute_hash("kani", "h", "fn a(){}", &["--flag-a"]);
+        let h2 = ProofCache::compute_hash("kani", "h", "fn a(){}", &["--flag-b"]);
+        assert_ne!(h1, h2);
+
+        let mut cache = ProofCache::open(tmp.path()).unwrap();
+        cache
+            .put(CachedOutcome {
+                hash: h1.clone(),
+                tool: "kani".into(),
+                target: "h".into(),
+                success: true,
+                summary: "VERIFIED".into(),
+                payload_json: "{}".into(),
+            })
+            .unwrap();
+
+        let reopened = ProofCache::open(tmp.path()).unwrap();
+        let entry = reopened.get(&h1).expect("cached entry must persist");
+        assert!(entry.success);
+        assert_eq!(entry.summary, "VERIFIED");
     }
 }
