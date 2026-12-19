@@ -158,7 +158,8 @@ Report: [`benchmarks/results/verusage-100-v2-tier0-clean.md`](benchmarks/results
 
 ## CI/CD & MCP Integration
 
-- **GitHub Actions Proof Gate:** Drop-in workflow at [`.github/workflows/kernalith-proof-gate.yml`](.github/workflows/kernalith-proof-gate.yml).
+- **Actions-Free Local & Colab CI:** Run `bash scripts/ci-local.sh` locally or inside [`notebooks/kernalith_v2_colab.ipynb`](notebooks/kernalith_v2_colab.ipynb) (Linux x86_64). Set `GITHUB_STATUS_TOKEN` (fine-grained PAT with `statuses:write`) to post a commit status check directly to GitHub without GitHub Actions.
+- **GitHub Actions Proof Gate (Manual):** [`.github/workflows/kernalith-proof-gate.yml`](.github/workflows/kernalith-proof-gate.yml) uses `workflow_dispatch` and calls `bash scripts/ci-local.sh`.
 - **AI Coding Agent MCP Config** (Claude Code / Cursor / Antigravity):
 
 ```json
