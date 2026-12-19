@@ -1,60 +1,50 @@
-# Kernalith V2.0 — Oturum Kapanış & Devam Rehberi (`2026-12-08`)
+# Kernalith V3.0 Oturum Kapanış ve Devam Rehberi (`2026-12-19`)
 
-Bu dosya, yeni bir oturumda sıfır bağlam kaybıyla doğrudan kaldığın yerden devam etmen için Kernalith V2.0'ın kesin durumunu, doğrulanmış bounty paketlerini ve sıradaki hamleleri özetler.
+Bu dosya, Kernalith kod tabanının ve açık `verify-rust-std` / `verifast` PR'larının güncel durumunu özetler.
 
 ---
 
-## 1. Mevcut Durum (V2.0 — Tamamlandı & Doğrulandı)
+## 1. Kernalith Kod Tabanı (V3.0, `main`)
 
-- **Proje Dizini:** `/Users/atakankarakas/projects/Kernalith` (`main` dalı, `v0.2.0`)
-- **Kurulu Release Binary:** `/Users/atakankarakas/.cargo/bin/kernalith` (17 alt komut, 8 MCP aracı)
-- **Motor Yükseltmeleri (V1.0 -> V2.0):**
-  - `verus_syn` gerçek Verus AST motoru + Verus geçişli dilimleyici + çoklu dosya `slice-workspace`
-  - Saldırı-dayanıklı CFG/AST Kapısı (`KRN-001`..`KRN-107`, 10 teknikli red-team testli + sentez delta kapısı `audit_verus_candidate_delta`)
-  - `rag.rs` içindeki tüm sabitlenmiş benchmark cevapları temizlendi; `1.074` resmi `vstd` lemmalı BM25 indeksi (`.kernalith/vstd_index.json`) eklendi
-  - Tier-0 paralel 0-token Verus kanıtlayıcısı + kalıcı Best-First arama ağacı + AST-seviye Compositional Crossover + alan-genel Kani & Verus onarım motoru
-  - `verify-std`, `VeriFast`, `Flux`, `Verus --output-json --profile` arka uçları + yetim `cbmc`/`z3` önleyen Unix process-group (`process_group(0)` + `kill -9 -pgid`) zaman aşımı koruması
-  - Paralel Kani (`unsafe-ptr` OOB dahil) + Verus `exec fn` mutasyon öldürme motoru
-  - Gerçek Ed25519 kriptografik sertifika imzalama (`kernalith.proof-certificate.v2`) & çevrimdışı doğrulama (`kernalith verify-cert`, anahtar: `.kernalith/signing.key`)
+- **Proje Dizini:** `/Users/atakankarakas/projects/Kernalith`
+- **CLI ve MCP:** 23 alt komutlu CLI + 14 araçlı JSON-RPC 2.0 MCP stdio sunucusu (`kernalith mcp`).
+- **VeriFast Anti-Tampering Gate (`KRN-201`..`KRN-210`):**
+  - 4 `verify-rust-std` PR'ındaki 5 tur denetimin sertleştirme kuralları `crates/kernalith-ast/src/verifast_gate.rs` içine taşındı:
+    - Rust VeriFast `lem` / `lem_auto` ve C/Java `lemma` gövdesiz aksiyom tespiti (`KRN-204`),
+    - Kaçış kapıları (`#[verifast::trusted]`, `assume_correct`, `__VeriFast_wrapper`, `allow_assume`, `ignore_ref_creation`, `trusted_safe_trait_contract`, `KRN-206`),
+    - Normal-form denetimi: kod sonrası satır içi `//@`, hayalet blok içi `/*`/`*/`, dengesiz `/*@`/`@*/`, kontrol ve bidi karakterleri (`KRN-207`),
+    - Kaynak ekleme engeli: `#[path]`, `include!`, `include_str!`, `include_bytes!` (`KRN-208`),
+    - Denetimsiz `type_pred_def` / `type_proj_def` kontrolü (`KRN-209`),
+    - Dizin düzeyi bütünlük ve SHA-256 sabitleme (`kernalith gate <DIR> --pin-manifest <JSON>` / `--write-pin-manifest <JSON>`, `KRN-210`: sembolik bağ, dot-dosya, dosya türü, `.rsspec` SHA-256, anahtar sözcük sayısı ve sıralı satır SHA-256).
+  - Gerçek `verify-rust-std` 5. tur kanıt dizinleri üzerinde doğrulandı (`#842` Ch4 ve `#836` Ch18 sıfır yanlış pozitif ile doğrudan `PASS`).
+- **CI Notu:** `atakankarakas/Kernalith` public reposunda GitHub Actions şu an hesap düzeyinde faturalandırma kilidi nedeniyle koşmuyor (`account is locked due to a billing issue`). Workflow dosyası `.github/workflows/kernalith-proof-gate.yml` V3.0'a güncellendi; kilit açıldığında doğrudan çalışmaya hazır.
+- **Draft ve Yama Arşivi:** `docs/drafts/` `.gitignore` içine alındı; 1–5. tur yamaları ve `HANDOFF-2026-12-15.md` yerelde korunuyor.
 
-## 2. Doğrulanmış `verify-rust-std` Bounty Kanıt Paketleri (`bounties/`)
+---
 
-Toplam **32 / 32 kanıt doğrulandı (25 Kani + 7 Verus sınırsız), %100 mutasyon öldürme, 5 / 5 Ed25519 sertifikası `VALID`**:
+## 2. Açık `model-checking/verify-rust-std` PR'ları (19 Aralık 2026)
 
-1. **`bounties/challenge-30-int-log10/` (Challenge 30 `#728`, `int_log10`/`ilog2`/`ilog10`):** 10/10 sınırsız Kani harness, 3/3 (%100) `u32_impl` mutasyon öldürme, `proof.cert.json` `VALID`.
-2. **`bounties/challenge-08-smallsort/` (Challenge 8 `#56`, \$10.000 `SmallSort`):** 8/8 Kani harness (Knuth 0-1 Prensibi ile `sort9_optimal` & `sort13_optimal` tam polimorfik kanıt), 4/4 (%100) Kani `unsafe-ptr` OOB mutasyon öldürme + 3/3 sınırsız Verus `Multiset` kanıtı (4/4 Verus mutasyon öldürme), `kani.cert.json` + `verus.cert.json` `VALID`.
-3. **`bounties/challenge-10-string/` (Challenge 10 `#61`, \$10.000 `String`):** 7/7 Kani harness (3.707 CBMC kontrolü, 15/15 `kani::cover!`), 4/4 (%100) `insert_str` mutasyon öldürme + 4/4 sınırsız Verus UTF-8 kanıtı, `kani.cert.json` + `verus.cert.json` `VALID`.
+| PR | Challenge | Head (5. tur) | Negatif Paket | CI | Durum |
+|---|---|---|---|---|---|
+| `#842` | Ch4 (`btree::node`) | `c50b32b11bc` | 26/26 | 17/17 yeşil | OPEN, REVIEW_REQUIRED |
+| `#837` | Ch16 (`core::iter::adapters`) | `bfb68d8bcbe` | 36/36 | 17/17 yeşil | OPEN, REVIEW_REQUIRED |
+| `#840` | Ch17 (`core::slice` + `rotate.rs`) | `65d09ea5c51` | 44/44 | 17/17 yeşil | OPEN, REVIEW_REQUIRED |
+| `#836` | Ch18 (`core::slice::iter`) | `323c3d070de` | 29/29 | 17/17 yeşil | OPEN, REVIEW_REQUIRED |
+| `#833` | Anti-vacuity `kani::cover!` probes | `00437ad06bf` | N/A | Open | OPEN |
 
-## 3. Dürüst Sıfır-Sızıntılı Benchmark Sonuçları (`--no-memory`)
+### Kritik Bekleyenler
+- **`#797` (`sync-2026-11-23`):** 18 Aralık 23:42 UTC'de `lucasccordeiro` tarafından **APPROVED** oldu (hâlâ OPEN, `9d7035b8ecc`). `library/core/src/slice/mod.rs` hâlâ eski head ile birebir aynı (`diff` 0). `#797` birleşir birleşmez kullanıcı onayıyla `docs/drafts/upstream-2026-12/verify-rust-std-840-post797-r5.patch` `#840`'a gönderilecek.
+- **`#280` komite sorusu:** Yamalı VeriFast 26.10 politikası sorusu (15 Aralık) hâlâ yanıtsız.
+- **`verifast/verifast`:** `master` hâlâ `0a83dba42d` (9 Ekim). 28 PR (`#1083`–`#1118`) ve 4 issue (`#1092`, `#1115`, `#1116`, `#1117`) açık, 0 bakımcı yorumu.
 
-- **100 Görevlik Resmi `VeruSAGE-Bench` (`tasks-sampled-100`, yalnızca Tier-0, 0 LLM token):** **7 / 100 (%7,0)** doğrulandı (`$0.0000`, `136,0s` — 6 yeni 0-token çözüm, Atmosphere OS 9 fonksiyonlu container-tree değişmezi dahil). Rapor: `benchmarks/results/verusage-100-v2-tier0-clean.md`.
-- **Yerel 7B Sınır Testi (`qwen2.5-coder:7b`):** Sızıntılar temizlendiğinde tek başına 7B modelin çok-adımlı tümevarımlı Verus ve karmaşık Kani sentezinde ek kazanım üretmediği (0/4 Kani, 0 ek Verus) ampirik olarak doğrulandı; üretim sentezi için `KERNALITH_API_URL` / `KERNALITH_API_MODEL` / `KERNALITH_API_KEY` ile frontier API eskalasyonu kullanılmalıdır.
+---
 
-## 4. Hızlı Kontrol Komutları (Sıfır Ollama, Hafif)
+## 3. Yerel Doğrulama Komutları
 
 ```bash
 cd /Users/atakankarakas/projects/Kernalith
-
-# 1. Tüm 5 Ed25519 bounty sertifikasını anında doğrula (<1s)
-for c in \
-  bounties/challenge-30-int-log10/proof.cert.json \
-  bounties/challenge-08-smallsort/kani.cert.json \
-  bounties/challenge-08-smallsort/verus.cert.json \
-  bounties/challenge-10-string/kani.cert.json \
-  bounties/challenge-10-string/verus.cert.json; do
-  kernalith verify-cert --cert "$c"
-done
-
-# 2. 8 aşamalı canlı demo (~15s, $0 maliyet)
-./scripts/demo.sh
-
-# 3. Tüm workspace testleri ve clippy
-cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo install --path crates/kernalith-cli --force
 ```
-
-## 5. Sıradaki 4 Dış Aksiyon (Senin Onayınla GitHub'a Çıkış)
-
-1. **Kernalith V2.0'ı GitHub'da Yayınla:** Public repo açıp `git push -u origin main`.
-2. **PR 0 (Sıfır Riskli Güven PR'ı):** `model-checking/verify-rust-std` fork'unda `kernalith gate`'in yakaladığı 9 upstream ihlale (`core/ptr/non_null.rs`, `core/slice/ascii.rs`, `core/slice/memchr.rs`) `kani::cover!` ekle.
-3. **PR 1 -> PR 2 -> PR 3 (Bounty PR'ları):** Sırasıyla **Challenge 30 (`#728`)**, **Challenge 8 (`#56`, \$10.000)** ve **Challenge 10 (`#61`, \$10.000)** paketlerini fork'a port edip `kernalith verify-std` ile doğrulayarak PR aç.
-4. **Show HN + Hibeler:** `docs/03-sf-launch-and-grant-kit.md` kılavuzuyla Show HN çıkışı + el yazısı Emergent Ventures + Thiel Fellowship / YC başvuruları.

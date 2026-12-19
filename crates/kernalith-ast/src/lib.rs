@@ -1,17 +1,22 @@
 pub mod gate;
 pub mod slicer;
+pub mod verifast_gate;
 pub mod verus_ast;
 
 use anyhow::{Context, Result};
 
 pub use gate::{
-    audit_source, audit_spec_preservation, audit_verifast_annotations, audit_verus_candidate_delta,
+    audit_source, audit_spec_preservation, audit_verus_candidate_delta,
     audit_verus_spec_preservation, check_verus_invalid_syntax, GatePolicy, GateReport,
     GateViolation, Severity,
 };
 pub use slicer::{
     build_repo_map, slice_function, slice_workspace_function, RankedFile, RankedSymbol,
     RepoMapReport, SliceReport,
+};
+pub use verifast_gate::{
+    audit_verifast_annotations, audit_verifast_annotations_with_opts, audit_verifast_dir,
+    contains_verifast_markers, VerifastDirReport, VerifastPinManifest,
 };
 pub use verus_ast::{
     extract_proof_statements, extract_verus_functions, list_target_proof_fns, patch_verus_fn_body,

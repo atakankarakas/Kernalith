@@ -7,9 +7,9 @@ use cert::{
 };
 use clap::{Parser, Subcommand};
 use kernalith_ast::{
-    audit_source, audit_spec_preservation, audit_verus_candidate_delta,
+    audit_source, audit_spec_preservation, audit_verifast_dir, audit_verus_candidate_delta,
     audit_verus_spec_preservation, build_repo_map, slice_function, slice_workspace_function,
-    GatePolicy,
+    GatePolicy, VerifastPinManifest,
 };
 use kernalith_mutate::{generate_mutants, generate_verus_exec_mutants};
 use kernalith_search::{
@@ -60,13 +60,19 @@ enum Commands {
         workspace_manifest: Option<PathBuf>,
     },
 
-    /// Run Kernalith's Adversarial CFG + `verus_syn` Zero-Cheat Gate on a Rust/Verus file
+    /// Run Kernalith's Adversarial CFG + `verus_syn` + VeriFast Zero-Cheat Gate on a file or VeriFast directory
     Gate {
-        /// Path to the Rust/Verus source file
+        /// Path to the Rust/Verus/VeriFast source file or VeriFast `verified/` proof directory
         file: PathBuf,
         /// Forbid `unsafe` blocks inside proof harnesses
         #[arg(long)]
         forbid_unsafe_in_proofs: bool,
+        /// Optional JSON pin manifest to verify trusted file SHA-256 hashes & keyword counts (directory mode)
+        #[arg(long)]
+        pin_manifest: Option<PathBuf>,
+        /// Write a JSON pin manifest for a passing VeriFast proof directory (directory mode)
+        #[arg(long)]
+        write_pin_manifest: Option<PathBuf>,
     },
 
     /// Run AST mutation generation & parallel Anti-Vacuous Mutation Kill Audit (Kani or Verus)
@@ -447,7 +453,67 @@ fn cmd_slice(
     Ok(())
 }
 
-fn cmd_gate(file: &Path, forbid_unsafe: bool, json_out: bool) -> Result<()> {
+fn cmd_gate(
+    file: &Path,
+    forbid_unsafe: bool,
+    pin_manifest: Option<&Path>,
+    write_pin_manifest: Option<&Path>,
+    json_out: bool,
+) -> Result<()> {
+    if file.is_dir() {
+        let loaded_pin = match pin_manifest {
+            Some(p) => {
+                let raw = fs::read_to_string(p)
+                    .with_context(|| format!("Failed to read pin manifest {}", p.display()))?;
+                let parsed: VerifastPinManifest = serde_json::from_str(&raw)
+                    .with_context(|| format!("Invalid JSON in pin manifest {}", p.display()))?;
+                Some(parsed)
+            }
+            None => None,
+        };
+        let report = audit_verifast_dir(file, loaded_pin.as_ref())?;
+
+        if let Some(out_path) = write_pin_manifest {
+            if report.passed {
+                let pin = VerifastPinManifest {
+                    pinned_file_sha256: report.trusted_file_sha256.clone(),
+                    word_counts: report.word_counts.clone(),
+                    line_sha256: report.line_sha256.clone(),
+                };
+                if let Some(parent) = out_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent)?;
+                    }
+                }
+                fs::write(out_path, serde_json::to_string_pretty(&pin)?)?;
+            }
+        }
+
+        if json_out {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            let badge = if report.passed { "PASS" } else { "FAIL" };
+            println!(
+                "Kernalith VeriFast Proof Directory Gate: [{badge}] ({} .rs file(s), {} trusted spec(s))",
+                report.rs_files_audited,
+                report.trusted_file_sha256.len()
+            );
+            for (word, count) in &report.word_counts {
+                if *count > 0 {
+                    println!("  word `{word}`: {count}");
+                }
+            }
+            for v in &report.violations {
+                println!("  [{}] `{}` -> {}", v.rule_id, v.function, v.message);
+            }
+        }
+
+        if !report.passed {
+            std::process::exit(2);
+        }
+        return Ok(());
+    }
+
     let src = fs::read_to_string(file)
         .with_context(|| format!("Failed to read {}", file.display()))?;
     let policy = GatePolicy {
@@ -2049,7 +2115,15 @@ fn main() -> Result<()> {
         Commands::Gate {
             file,
             forbid_unsafe_in_proofs,
-        } => cmd_gate(&file, forbid_unsafe_in_proofs, cli.json),
+            pin_manifest,
+            write_pin_manifest,
+        } => cmd_gate(
+            &file,
+            forbid_unsafe_in_proofs,
+            pin_manifest.as_deref(),
+            write_pin_manifest.as_deref(),
+            cli.json,
+        ),
         Commands::Mutate {
             file,
             target_fn,

@@ -372,3 +372,96 @@ fn cli_v3_repo_map_diagnose_and_dsse_intoto_attestation() {
         String::from_utf8_lossy(&verify_dsse.stdout)
     );
 }
+
+#[test]
+fn cli_gate_verifast_dir_pinning_and_anti_tampering() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vdir = tmp.path().join("verified");
+    std::fs::create_dir_all(&vdir).unwrap();
+    std::fs::write(
+        vdir.join("std_extra.rsspec"),
+        "/*@ lem trusted_bound(n: usize); req n >= 0; ens n >= 0; @*/\n",
+    )
+    .unwrap();
+    std::fs::write(
+        vdir.join("lib.rs"),
+        "/*@\nlem helper_ok(x: usize)\n    req x > 0;\n    ens x >= 1;\n{\n    assert x >= 1;\n}\n@*/\npub fn f(x: usize) -> usize {\n    x\n}\n",
+    )
+    .unwrap();
+
+    let pin_path = tmp.path().join("verifast-pin.json");
+
+    // 1. Audit clean directory & emit pin manifest
+    let out1 = Command::new(kernalith_bin())
+        .args([
+            "--json",
+            "gate",
+            vdir.to_str().unwrap(),
+            "--write-pin-manifest",
+            pin_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run gate on clean verifast dir");
+    assert!(
+        out1.status.success(),
+        "clean VeriFast dir should pass: {}",
+        String::from_utf8_lossy(&out1.stdout)
+    );
+    let rep1: Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert_eq!(rep1["passed"], true);
+    assert_eq!(rep1["rs_files_audited"], 1);
+    assert_eq!(rep1["word_counts"]["lem"], 1);
+    assert!(pin_path.exists(), "pin manifest must be written");
+
+    // 2. Re-verify against pin manifest -> must pass
+    let out2 = Command::new(kernalith_bin())
+        .args([
+            "--json",
+            "gate",
+            vdir.to_str().unwrap(),
+            "--pin-manifest",
+            pin_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run gate with pin manifest");
+    assert!(out2.status.success(), "pinned clean dir must pass");
+
+    // 3. Tamper with std_extra.rsspec, add inline `//@`, `type_pred_def`, and hidden dotfile
+    std::fs::write(
+        vdir.join("std_extra.rsspec"),
+        "/*@ lem trusted_bound(n: usize); req true; ens false; @*/\n",
+    )
+    .unwrap();
+    std::fs::write(
+        vdir.join("lib.rs"),
+        "/*@\ntype_pred_def <Foo>.own = fake_own;\n@*/\npub fn f(x: usize) -> usize {\n    let y = x; //@ assert true;\n    y\n}\n",
+    )
+    .unwrap();
+    std::fs::write(vdir.join(".hidden.rs"), "pub fn sneak() {}\n").unwrap();
+
+    let out3 = Command::new(kernalith_bin())
+        .args([
+            "--json",
+            "gate",
+            vdir.to_str().unwrap(),
+            "--pin-manifest",
+            pin_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run gate on tampered verifast dir");
+    assert!(!out3.status.success(), "tampered VeriFast dir must fail");
+    let rep3: Value = serde_json::from_slice(&out3.stdout).unwrap();
+    assert_eq!(rep3["passed"], false);
+    let rules: Vec<&str> = rep3["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["rule_id"].as_str().unwrap())
+        .collect();
+    for expected in ["KRN-207", "KRN-209", "KRN-210"] {
+        assert!(
+            rules.contains(&expected),
+            "expected {expected} on tampered VeriFast dir, got: {rules:?}"
+        );
+    }
+}

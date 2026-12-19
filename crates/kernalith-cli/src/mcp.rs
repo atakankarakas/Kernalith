@@ -1,6 +1,9 @@
 use crate::cert::verify_certificate;
 use anyhow::Result;
-use kernalith_ast::{audit_source, build_repo_map, slice_function, GatePolicy};
+use kernalith_ast::{
+    audit_source, audit_verifast_dir, build_repo_map, slice_function, GatePolicy,
+    VerifastPinManifest,
+};
 use kernalith_mutate::generate_mutants;
 use kernalith_search::{
     diagnose_kani_repair_hints, diagnose_verifast_repair_hints, diagnose_verus_repair_hints,
@@ -147,11 +150,12 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "kernalith_gate",
-            "description": "Run Kernalith's Adversarial CFG + `verus_syn` + VeriFast Zero-Cheat Gate (KRN-001..013 Kani, KRN-101..108 Verus & VeruSAGE syntax, KRN-201..206 VeriFast ghost annotations).",
+            "description": "Run Kernalith's Adversarial CFG + `verus_syn` + VeriFast Zero-Cheat Gate (KRN-001..013 Kani, KRN-101..108 Verus & VeruSAGE syntax, KRN-201..210 VeriFast anti-tampering & directory SHA-256 pinning).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "file": { "type": "string", "description": "Absolute path to Rust/Verus/VeriFast source file" }
+                    "file": { "type": "string", "description": "Absolute path to Rust/Verus/VeriFast source file OR VeriFast `verified/` directory" },
+                    "pin_manifest": { "type": "string", "description": "Optional JSON pin manifest path when auditing a VeriFast directory" }
                 },
                 "required": ["file"]
             }
@@ -313,9 +317,22 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
         }
         "kernalith_gate" => {
             let file = args["file"].as_str().unwrap_or("");
-            let src = fs::read_to_string(file)?;
-            let report = audit_source(&src, &GatePolicy::default())?;
-            Ok(serde_json::to_value(report)?)
+            let path = Path::new(file);
+            if path.is_dir() {
+                let pin = match args["pin_manifest"].as_str() {
+                    Some(p) if !p.is_empty() => {
+                        let raw = fs::read_to_string(p)?;
+                        Some(serde_json::from_str::<VerifastPinManifest>(&raw)?)
+                    }
+                    _ => None,
+                };
+                let report = audit_verifast_dir(path, pin.as_ref())?;
+                Ok(serde_json::to_value(report)?)
+            } else {
+                let src = fs::read_to_string(path)?;
+                let report = audit_source(&src, &GatePolicy::default())?;
+                Ok(serde_json::to_value(report)?)
+            }
         }
         "kernalith_verify_kani" => {
             let manifest = args["manifest_path"].as_str().unwrap_or("");

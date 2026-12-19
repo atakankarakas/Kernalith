@@ -17,8 +17,9 @@ Kernalith V3.0 exposes 14 MCP tools (via the `kernalith` MCP server) and matchin
    - Workspace architecture overview: `kernalith repo-map crates/ --max-files 15` (MCP: `kernalith_repo_map`).
    - Minimal transitive proof slice: `kernalith slice path/to/file.rs --fn target_fn` (MCP: `kernalith_slice`).
 2. **Run the Zero-Cheat Gate before trusting any proof**:
-   - `kernalith --json gate path/to/file.rs` (MCP: `kernalith_gate`).
-   - Blocks Kani vacuity/bypasses (`KRN-001`..`KRN-013`), Verus cheats and invalid syntax (`KRN-101`..`KRN-108`), and VeriFast ghost cheats (`KRN-201`..`KRN-206`).
+   - Single file: `kernalith --json gate path/to/file.rs` (MCP: `kernalith_gate`).
+   - VeriFast `verified/` proof directory: `kernalith --json gate path/to/verified --pin-manifest pin.json` (or `--write-pin-manifest pin.json`).
+   - Blocks Kani vacuity/bypasses (`KRN-001`..`KRN-013`), Verus cheats and invalid syntax (`KRN-101`..`KRN-108`), and VeriFast ghost cheats, escape hatches, normal-form evasion, source inclusion, unchecked `type_pred_def`, and tampered directory pins (`KRN-201`..`KRN-210`).
 3. **Run the target verifier backend**:
    - Verus: `kernalith verify-verus file.rs --rlimit 20` (MCP: `kernalith_verify_verus`).
    - Kani crate: `kernalith verify --manifest-path Cargo.toml --harness my_harness` (MCP: `kernalith_verify_kani`).

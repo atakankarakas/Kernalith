@@ -761,11 +761,13 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "cargo_metadata",
+ "hex",
  "prettyplease",
  "proc-macro2",
  "quote",
  "regex",
  "serde",
+ "sha2 0.10.9",
  "syn 2.0.119",
  "tempfile",
  "verus_syn",
@@ -830,6 +832,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
 ]
 
 [[package]]

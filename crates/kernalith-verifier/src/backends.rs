@@ -726,3 +726,56 @@ pub fn run_rust_security_audit(manifest_path: &Path) -> Result<SecurityAuditRepo
         checks,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_std_flags_include_required_aws_ci_contracts() {
+        for required in [
+            "function-contracts",
+            "mem-predicates",
+            "loop-contracts",
+            "quantifiers",
+            "stubbing",
+        ] {
+            assert!(
+                VERIFY_STD_UNSTABLE_FLAGS.contains(&required),
+                "missing required verify-std flag: {required}"
+            );
+        }
+    }
+
+    #[test]
+    fn count_unsafe_tokens_ignores_comments_and_target_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let target_dir = tmp.path().join("target");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&target_dir).unwrap();
+
+        std::fs::write(
+            src_dir.join("lib.rs"),
+            r#"
+// unsafe fn commented_out() {}
+pub unsafe fn real_unsafe() {
+    unsafe {
+        let _ = 1;
+    }
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(target_dir.join("gen.rs"), "pub unsafe fn ignored() {}\n").unwrap();
+
+        assert_eq!(count_unsafe_tokens(tmp.path()), 2);
+    }
+
+    #[test]
+    fn run_cmd_with_timeout_completes_fast_command() {
+        let mut cmd = Command::new("true");
+        let (status, _out, _err, _ms) = run_cmd_with_timeout(&mut cmd, 5, "run true").unwrap();
+        assert!(status.is_some_and(|s| s.success()));
+    }
+}
