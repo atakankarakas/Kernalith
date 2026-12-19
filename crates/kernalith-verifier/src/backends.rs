@@ -46,53 +46,21 @@ pub fn run_kani_verify_std(
         .and_then(|s| s.parse().ok())
         .unwrap_or(180);
 
-    let started = Instant::now();
     let mut cmd = Command::new("kani");
-    cmd.env("PATH", build_tool_path_env())
-        .arg("verify-std")
+    cmd.arg("verify-std")
         .arg(std_library_path)
         .args(VERIFY_STD_UNSTABLE_FLAGS)
         .arg("--harness")
         .arg(harness)
-        .args(extra_args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .args(extra_args);
 
-    let mut child = cmd
-        .spawn()
-        .context("Failed to execute `kani verify-std`. Ensure `kani` is installed on PATH.")?;
+    let (status_opt, stdout, stderr, duration_ms) = run_cmd_with_timeout(
+        &mut cmd,
+        timeout_secs,
+        "Failed to execute `kani verify-std`. Ensure `kani` is installed on PATH.",
+    )?;
 
-    let mut stdout_pipe = child.stdout.take().unwrap();
-    let mut stderr_pipe = child.stderr.take().unwrap();
-    let out_handle = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stdout_pipe.read_to_string(&mut s);
-        s
-    });
-    let err_handle = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stderr_pipe.read_to_string(&mut s);
-        s
-    });
-
-    let deadline = Duration::from_secs(timeout_secs);
-    let status_opt = loop {
-        if let Some(st) = child.try_wait()? {
-            break Some(st);
-        }
-        if started.elapsed() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    };
-
-    let duration_ms = started.elapsed().as_millis();
-    let stdout = out_handle.join().unwrap_or_default();
-    let stderr = err_handle.join().unwrap_or_default();
-
-    if status_opt.is_none() {
+    let Some(status) = status_opt else {
         return Ok(KaniReport {
             harness: harness.to_string(),
             status: KaniStatus::SolverTimeout,
@@ -105,11 +73,10 @@ pub fn run_kani_verify_std(
             concrete_playback: None,
             raw_summary: format!("kani verify-std TIMEOUT after {timeout_secs}s"),
         });
-    }
+    };
 
-    let exit_ok = status_opt.unwrap().success();
     let combined = format!("{stdout}\n{stderr}");
-    Ok(parse_kani_output(harness, &combined, exit_ok, duration_ms))
+    Ok(parse_kani_output(harness, &combined, status.success(), duration_ms))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -777,5 +744,13 @@ pub unsafe fn real_unsafe() {
         let mut cmd = Command::new("true");
         let (status, _out, _err, _ms) = run_cmd_with_timeout(&mut cmd, 5, "run true").unwrap();
         assert!(status.is_some_and(|s| s.success()));
+    }
+
+    #[test]
+    fn run_cmd_with_timeout_kills_slow_process_group() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("10");
+        let (status, _out, _err, _ms) = run_cmd_with_timeout(&mut cmd, 1, "run sleep").unwrap();
+        assert!(status.is_none(), "expected timeout termination");
     }
 }

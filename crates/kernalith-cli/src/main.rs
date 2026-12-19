@@ -639,7 +639,7 @@ fn cmd_mutate(
 
     let mutants = generate_mutants(&src, target_fn, max_mutants)?;
 
-    if manifest_path.is_none() || harness.is_none() {
+    let (Some(manifest), Some(harness_name)) = (manifest_path, harness) else {
         if json_out {
             println!("{}", serde_json::to_string_pretty(&mutants)?);
         } else {
@@ -654,14 +654,13 @@ fn cmd_mutate(
             println!("\nPass `--manifest-path` and `--harness` (or `--verus`) to execute live Anti-Vacuous Mutation Kill testing.");
         }
         return Ok(());
-    }
+    };
 
-    let manifest = manifest_path.unwrap();
-    let harness_name = harness.unwrap();
-    let crate_root = manifest
+    let manifest_parent = manifest
         .parent()
-        .context("Invalid manifest path")?
-        .canonicalize()?;
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let crate_root = manifest_parent.canonicalize()?;
     let rel_file = file
         .canonicalize()?
         .strip_prefix(&crate_root)
@@ -1826,13 +1825,13 @@ fn cmd_certify(opts: CertifyOpts<'_>) -> Result<()> {
     let (_, rustc_ver) = check_tool("rustc", &["--version"]);
 
     let gate = audit_source(&src, &GatePolicy::default())?;
-    let is_kani = manifest_path.is_some() && harness.is_some();
-
-    let payload = if is_kani {
-        let manifest = manifest_path.unwrap();
-        let harness_name = harness.unwrap();
+    let payload = if let (Some(manifest), Some(harness_name)) = (manifest_path, harness) {
         let (_, kani_ver) = check_tool("cargo", &["kani", "--version"]);
-        let crate_root = manifest.parent().unwrap().canonicalize()?;
+        let manifest_parent = manifest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let crate_root = manifest_parent.canonicalize()?;
         let lock_sha = fs::read_to_string(crate_root.join("Cargo.lock"))
             .ok()
             .map(|s| sha256_hex(&s));

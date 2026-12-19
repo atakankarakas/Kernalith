@@ -416,11 +416,18 @@ fn base64_decode(input: &str) -> Result<Vec<u8>> {
     };
     let mut out = Vec::with_capacity((clean.len() / 4) * 3);
     let (chunks, _) = clean.as_chunks::<4>();
-    for chunk in chunks {
+    let last_idx = chunks.len().saturating_sub(1);
+    for (idx, chunk) in chunks.iter().enumerate() {
         let a = val(chunk[0])?;
         let b = val(chunk[1])?;
         let pad1 = chunk[2] == b'=';
         let pad2 = chunk[3] == b'=';
+        if (pad1 || pad2) && idx != last_idx {
+            bail!("Invalid base64 padding before final quantum");
+        }
+        if pad1 && !pad2 {
+            bail!("Invalid base64 padding sequence `=X`");
+        }
         let c = if pad1 { 0 } else { val(chunk[2])? };
         let d = if pad2 { 0 } else { val(chunk[3])? };
         let triple = (a << 18) | (b << 12) | (c << 6) | d;
@@ -470,5 +477,42 @@ mod tests {
 
         let bad = verify_certificate(&bad_path, Some(&src_path), None).unwrap();
         assert!(!bad.valid_signature && !bad.certified_claim);
+    }
+
+    #[test]
+    fn base64_decode_rejects_malformed_padding() {
+        assert_eq!(base64_decode(&base64_encode(b"kernalith")).unwrap(), b"kernalith");
+        assert!(base64_decode("AA=A").is_err());
+        assert!(base64_decode("AA==AAAA").is_err());
+        assert!(base64_decode("=AAA").is_err());
+        assert!(base64_decode("ABC").is_err());
+    }
+
+    #[test]
+    fn verify_dsse_rejects_wrong_pubkey_and_stale_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_path = tmp.path().join("proof.rs");
+        fs::write(&src_path, "pub fn ok() -> u32 { 1 }\n").unwrap();
+        let key_path = tmp.path().join("key.hex");
+        let dsse_path = tmp.path().join("proof.intoto.jsonl");
+
+        let payload = serde_json::json!({
+            "backend": "verus",
+            "file": src_path.display().to_string(),
+            "source_sha256": sha256_hex("pub fn ok() -> u32 { 1 }\n"),
+            "certified": true,
+        });
+        let env = sign_dsse_in_toto(payload, &key_path).unwrap();
+        fs::write(&dsse_path, serde_json::to_string_pretty(&env).unwrap()).unwrap();
+
+        // Wrong expected pubkey must fail
+        assert!(verify_certificate(&dsse_path, Some(&src_path), Some("00".repeat(32).as_str())).is_err());
+
+        // Modified source file must be detected as stale
+        fs::write(&src_path, "pub fn ok() -> u32 { 2 }\n").unwrap();
+        let stale = verify_certificate(&dsse_path, Some(&src_path), None).unwrap();
+        assert!(stale.valid_signature);
+        assert_eq!(stale.source_hash_matched, Some(false));
+        assert!(!stale.certified_claim);
     }
 }
