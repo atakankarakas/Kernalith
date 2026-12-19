@@ -22,18 +22,18 @@ Bu dosya, Kernalith kod tabanının ve açık `verify-rust-std` / `verifast` PR'
 
 ---
 
-## 2. Açık `model-checking/verify-rust-std` PR'ları (19 Aralık 2026)
+## 2. Açık `model-checking/verify-rust-std` PR'ları (20 Aralık 2026)
 
-| PR | Challenge | Head (5. tur) | Negatif Paket | CI | Durum |
-|---|---|---|---|---|---|
-| `#842` | Ch4 (`btree::node`) | `c50b32b11bc` | 26/26 | 17/17 yeşil | OPEN, REVIEW_REQUIRED |
-| `#837` | Ch16 (`core::iter::adapters`) | `bfb68d8bcbe` | 36/36 | 17/17 yeşil | OPEN, REVIEW_REQUIRED |
-| `#840` | Ch17 (`core::slice` + `rotate.rs`) | `65d09ea5c51` | 44/44 | 17/17 yeşil | OPEN, REVIEW_REQUIRED |
-| `#836` | Ch18 (`core::slice::iter`) | `323c3d070de` | 29/29 | 17/17 yeşil | OPEN, REVIEW_REQUIRED |
-| `#833` | Anti-vacuity `kani::cover!` probes | `00437ad06bf` | N/A | Open | OPEN |
+| PR | Challenge | Head | Etiket | Durum |
+|---|---|---|---|---|
+| `#842` | Ch4 (`btree::node`) | `c50b32b11bc` | `Challenge` | OPEN, MERGEABLE, REVIEW_REQUIRED |
+| `#837` | Ch16 (`core::iter::adapters`) | `bfb68d8bcbe` | `Challenge` | OPEN, MERGEABLE, REVIEW_REQUIRED |
+| `#840` | Ch17 (`core::slice` + `rotate.rs`) | `1e002fc356b` (`#797` sonrası güncellendi) | `Challenge` | OPEN, MERGEABLE, REVIEW_REQUIRED |
+| `#836` | Ch18 (`core::slice::iter`) | `323c3d070de` | `Challenge` | OPEN, MERGEABLE, REVIEW_REQUIRED |
+| `#833` | Anti-vacuity `kani::cover!` probes | `00437ad06bf` | `Maintenance` | OPEN, **APPROVED** (`feliperodri`, 19 Aralık) |
 
-### Kritik Bekleyenler
-- **`#797` (`sync-2026-11-23`):** 18 Aralık 23:42 UTC'de `lucasccordeiro` tarafından **APPROVED** oldu (hâlâ OPEN, `9d7035b8ecc`). `library/core/src/slice/mod.rs` hâlâ eski head ile birebir aynı (`diff` 0). `#797` birleşir birleşmez kullanıcı onayıyla `docs/drafts/upstream-2026-12/verify-rust-std-840-post797-r5.patch` `#840`'a gönderilecek.
+### Kritik Durum
+- **`#797` (`sync-2026-11-23`):** 19 Aralık 21:03 UTC'de `main`'e birleşti (`b700ffa4dc`). Yalnızca `library/core/src/slice/mod.rs` değişti (4 doc örneği, +20 satır). `#840` fast-forward commit `1e002fc356b` ile güncellendi (alt ağaç hash'i `67f09e2953ee`, Colab'da doğrulanan `fc4150d8c09` ile birebir aynı).
 - **`#280` komite sorusu:** Yamalı VeriFast 26.10 politikası sorusu (15 Aralık) hâlâ yanıtsız.
 - **`verifast/verifast`:** `master` hâlâ `0a83dba42d` (9 Ekim). 28 PR (`#1083`–`#1118`) ve 4 issue (`#1092`, `#1115`, `#1116`, `#1117`) açık, 0 bakımcı yorumu.
 
