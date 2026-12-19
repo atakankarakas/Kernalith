@@ -173,8 +173,12 @@ fn parse_lenient(source: &str) -> Result<syn::File> {
     syn::parse_file(&norm).context("Failed to parse Rust source for mutation")
 }
 
-fn visit_target_fn_mut<V: VisitMut>(file: &mut syn::File, target_fn: &str, visitor: &mut V) -> bool {
-    for item in &mut file.items {
+fn visit_items_for_target_mut<V: VisitMut>(
+    items: &mut [Item],
+    target_fn: &str,
+    visitor: &mut V,
+) -> bool {
+    for item in items {
         match item {
             Item::Fn(f) if f.sig.ident == target_fn => {
                 visitor.visit_block_mut(&mut f.block);
@@ -190,10 +194,21 @@ fn visit_target_fn_mut<V: VisitMut>(file: &mut syn::File, target_fn: &str, visit
                     }
                 }
             }
+            Item::Mod(md) => {
+                if let Some((_, sub_items)) = &mut md.content {
+                    if visit_items_for_target_mut(sub_items, target_fn, visitor) {
+                        return true;
+                    }
+                }
+            }
             _ => {}
         }
     }
     false
+}
+
+fn visit_target_fn_mut<V: VisitMut>(file: &mut syn::File, target_fn: &str, visitor: &mut V) -> bool {
+    visit_items_for_target_mut(&mut file.items, target_fn, visitor)
 }
 
 /// Generates deterministic AST mutants for `target_fn` covering arithmetic, bitwise,
@@ -226,55 +241,191 @@ pub fn generate_mutants(source: &str, target_fn: &str, max_mutants: usize) -> Re
     Ok(mutants)
 }
 
+fn is_inside_comment_or_string(src: &str, target_pos: usize) -> bool {
+    let bytes = src.as_bytes();
+    let limit = target_pos.min(bytes.len());
+    let mut i = 0usize;
+    let mut in_lc = false;
+    let mut bc_depth = 0usize;
+    let mut in_str = false;
+
+    while i < limit {
+        let b = bytes[i];
+        if in_lc {
+            if b == b'\n' {
+                in_lc = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bc_depth > 0 {
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                bc_depth += 1;
+                i += 2;
+                continue;
+            }
+            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                bc_depth -= 1;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if in_str {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            in_lc = true;
+            i += 2;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            bc_depth = 1;
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    in_lc || bc_depth > 0 || in_str
+}
+
+/// Computes byte spans `[start, end)` of `proof { ... }` blocks inside a Verus function body
+/// using comment- and string-aware brace tracking so mutations stay strictly on executable code.
+fn find_proof_block_spans(body: &str) -> Vec<(usize, usize)> {
+    let bytes = body.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+
+    while i + 5 < bytes.len() {
+        if &bytes[i..i + 5] == b"proof"
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+            && !is_inside_comment_or_string(body, i)
+        {
+            let mut j = i + 5;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'{' {
+                let mut depth = 0i32;
+                let mut k = j;
+                while k < bytes.len() {
+                    if !is_inside_comment_or_string(body, k) {
+                        if bytes[k] == b'{' {
+                            depth += 1;
+                        } else if bytes[k] == b'}' {
+                            depth -= 1;
+                            if depth == 0 {
+                                spans.push((j, k + 1));
+                                i = k + 1;
+                                break;
+                            }
+                        }
+                    }
+                    k += 1;
+                }
+                if depth == 0 {
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    spans
+}
+
+/// Locates the `{ ... }` body brace offsets `(open_brace, close_brace)` of `fn <target_fn>`
+/// ignoring comments, string literals, prefix-colliding names, and bodyless trait declarations.
+fn locate_fn_body_braces(source: &str, target_fn: &str) -> Result<(usize, usize)> {
+    let needle = format!("fn {target_fn}");
+    let bytes = source.as_bytes();
+    let mut search_from = 0usize;
+
+    while let Some(rel) = source[search_from..].find(&needle) {
+        let pos = search_from + rel;
+        let after = pos + needle.len();
+        let prev_ok =
+            pos == 0 || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_');
+        let next_ok = matches!(
+            source[after..].chars().next(),
+            Some('(') | Some('<') | Some(' ') | Some('\t') | Some('\n') | Some('\r')
+        );
+        if !prev_ok || !next_ok || is_inside_comment_or_string(source, pos) {
+            search_from = after;
+            continue;
+        }
+
+        let mut i = after;
+        let mut p_depth = 0i32;
+        let mut b_depth = 0i32;
+        let mut open_brace = None;
+        while i < bytes.len() {
+            if is_inside_comment_or_string(source, i) {
+                i += 1;
+                continue;
+            }
+            match bytes[i] {
+                b'(' => p_depth += 1,
+                b')' => p_depth = (p_depth - 1).max(0),
+                b'[' => b_depth += 1,
+                b']' => b_depth = (b_depth - 1).max(0),
+                b'{' if p_depth == 0 && b_depth == 0 => {
+                    open_brace = Some(i);
+                    break;
+                }
+                b';' if p_depth == 0 && b_depth == 0 => break,
+                _ => {}
+            }
+            i += 1;
+        }
+
+        if let Some(ob) = open_brace {
+            let mut depth = 0i32;
+            for (j, &b) in bytes.iter().enumerate().skip(ob) {
+                if is_inside_comment_or_string(source, j) {
+                    continue;
+                }
+                if b == b'{' {
+                    depth += 1;
+                } else if b == b'}' {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok((ob, j));
+                    }
+                }
+            }
+            bail!("Unbalanced braces in Verus function `{target_fn}`");
+        }
+        search_from = after;
+    }
+
+    bail!("Target Verus function `{target_fn}` not found")
+}
+
 /// Generates anti-vacuous AST mutants inside a Verus `exec fn` body (`verus!{ ... }`)
-/// without altering `requires` / `ensures` specifications, auditing whether Verus
-/// postconditions genuinely detect buggy executable code.
+/// without altering `requires` / `ensures` specifications or `proof { ... }` blocks,
+/// auditing whether Verus postconditions genuinely detect buggy executable code.
 pub fn generate_verus_exec_mutants(
     source: &str,
     target_fn: &str,
     max_mutants: usize,
 ) -> Result<Vec<Mutant>> {
-    let needle = format!("fn {target_fn}");
-    let Some(fn_pos) = source.find(&needle) else {
-        bail!("Target Verus function `{target_fn}` not found");
-    };
-    let bytes = source.as_bytes();
-    let mut i = fn_pos + needle.len();
-    let mut p_depth = 0i32;
-    let mut open_brace = None;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'(' => p_depth += 1,
-            b')' => p_depth = (p_depth - 1).max(0),
-            b'{' if p_depth == 0 => {
-                open_brace = Some(i);
-                break;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    let Some(ob) = open_brace else {
-        bail!("Could not find body block for Verus function `{target_fn}`");
-    };
-    let mut depth = 0i32;
-    let mut close_brace = None;
-    for (j, &b) in bytes.iter().enumerate().skip(ob) {
-        if b == b'{' {
-            depth += 1;
-        } else if b == b'}' {
-            depth -= 1;
-            if depth == 0 {
-                close_brace = Some(j);
-                break;
-            }
-        }
-    }
-    let Some(cb) = close_brace else {
-        bail!("Unbalanced braces in Verus function `{target_fn}`");
-    };
-
+    let (ob, cb) = locate_fn_body_braces(source, target_fn)?;
     let body = &source[ob + 1..cb];
+    let proof_spans = find_proof_block_spans(body);
     let ops: &[(&str, &str, &str, &str)] = &[
         (" + 1", " + 2", "arithmetic", "Verus exec `+ 1` -> `+ 2`"),
         (" - 1", " - 2", "arithmetic", "Verus exec `- 1` -> `- 2`"),
@@ -292,10 +443,12 @@ pub fn generate_verus_exec_mutants(
         if mutants.len() >= max_mutants {
             break;
         }
-        if let Some(pos) = body.find(from) {
-            // Skip mutations inside `proof { ... }` blocks (we mutate executable logic!)
-            let prefix_in_body = &body[..pos];
-            if prefix_in_body.contains("proof {") && !prefix_in_body.contains('}') {
+        let mut search_from = 0usize;
+        while let Some(rel) = body[search_from..].find(from) {
+            let pos = search_from + rel;
+            search_from = pos + from.len();
+            let in_proof = proof_spans.iter().any(|&(s, e)| pos >= s && pos < e);
+            if in_proof || is_inside_comment_or_string(body, pos) {
                 continue;
             }
             let mut new_body = String::with_capacity(body.len() + 4);
@@ -315,6 +468,7 @@ pub fn generate_verus_exec_mutants(
                 mutated_source: mutated,
             });
             id += 1;
+            break;
         }
     }
 
@@ -366,5 +520,47 @@ verus! {
         assert!(!mutants.is_empty());
         assert!(mutants.iter().any(|m| m.mutated_source.contains("allocated + 2")));
         assert!(mutants.iter().all(|m| m.mutated_source.contains("ensures ok ==> true,")));
+    }
+
+    #[test]
+    fn verus_mutator_skips_prefix_collisions_comments_and_proof_blocks() {
+        let src = r#"
+// fn alloc() { x + 1 }
+verus! {
+    pub fn alloc_helper(z: u32) -> u32 { z + 1 }
+    pub fn alloc(x: u32) -> (r: u32)
+        ensures r == x + 1,
+    {
+        if x == 999 {
+            let _ = 0;
+        }
+        proof {
+            assert(x + 1 > x);
+        }
+        x + 1
+    }
+}
+"#;
+        let mutants = generate_verus_exec_mutants(src, "alloc", 4).unwrap();
+        assert!(!mutants.is_empty());
+        // Must mutate the exec `x + 1` after `proof { ... }`, NOT `alloc_helper` and NOT inside `proof { ... }`
+        let m = &mutants[0];
+        assert!(m.mutated_source.contains("pub fn alloc_helper(z: u32) -> u32 { z + 1 }"));
+        assert!(m.mutated_source.contains("assert(x + 1 > x);"));
+        assert!(m.mutated_source.contains("x + 2"));
+    }
+
+    #[test]
+    fn mutates_function_inside_submodule() {
+        let src = r#"
+mod inner {
+    pub fn inc(x: u32) -> u32 {
+        x + 1
+    }
+}
+"#;
+        let mutants = generate_mutants(src, "inc", 4).unwrap();
+        assert_eq!(mutants.len(), 1);
+        assert!(mutants[0].mutated_source.contains("x - 1"));
     }
 }

@@ -205,23 +205,33 @@ fn extract_fns_from_items(items: &[Item], out: &mut Vec<VerusFnItem>) {
 }
 
 /// Extracts all non-fn structural items (`struct`, `enum`, `type`, `const`, `trait`) inside `verus!{}`
-/// as `(kind, name, canonical_tokens)` so spec-preservation can detect struct/spec tampering too.
+/// (recursing into nested `mod` blocks) as `(kind, name, canonical_tokens)` so spec-preservation
+/// detects struct/const/trait tampering anywhere in the Verus module tree.
 pub fn extract_verus_type_defs(source: &str) -> Result<Vec<(String, String, String)>> {
     let blocks = parse_verus_blocks(source)?;
     let mut defs = Vec::new();
     for block in &blocks {
-        for item in &block.items {
-            match item {
-                Item::Struct(s) => defs.push(("struct".into(), s.ident.to_string(), norm_tokens(s))),
-                Item::Enum(e) => defs.push(("enum".into(), e.ident.to_string(), norm_tokens(e))),
-                Item::Type(t) => defs.push(("type".into(), t.ident.to_string(), norm_tokens(t))),
-                Item::Const(c) => defs.push(("const".into(), c.ident.to_string(), norm_tokens(c))),
-                Item::Trait(tr) => defs.push(("trait".into(), tr.ident.to_string(), norm_tokens(tr))),
-                _ => {}
-            }
-        }
+        extract_type_defs_from_items(&block.items, &mut defs);
     }
     Ok(defs)
+}
+
+fn extract_type_defs_from_items(items: &[Item], defs: &mut Vec<(String, String, String)>) {
+    for item in items {
+        match item {
+            Item::Struct(s) => defs.push(("struct".into(), s.ident.to_string(), norm_tokens(s))),
+            Item::Enum(e) => defs.push(("enum".into(), e.ident.to_string(), norm_tokens(e))),
+            Item::Type(t) => defs.push(("type".into(), t.ident.to_string(), norm_tokens(t))),
+            Item::Const(c) => defs.push(("const".into(), c.ident.to_string(), norm_tokens(c))),
+            Item::Trait(tr) => defs.push(("trait".into(), tr.ident.to_string(), norm_tokens(tr))),
+            Item::Mod(md) => {
+                if let Some((_, sub)) = &md.content {
+                    extract_type_defs_from_items(sub, defs);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 #[derive(Default)]
@@ -584,6 +594,70 @@ pub fn list_target_proof_fns(source: &str) -> Result<Vec<VerusFnItem>> {
         .collect())
 }
 
+/// Returns true if byte index `pos` sits inside a line comment (`//...`), block comment (`/*...*/`),
+/// or string literal (`"..."`) in `source`.
+fn is_inside_comment_or_string(source: &str, target_pos: usize) -> bool {
+    let bytes = source.as_bytes();
+    let limit = target_pos.min(bytes.len());
+    let mut i = 0usize;
+    let mut in_line_comment = false;
+    let mut block_comment_depth = 0usize;
+    let mut in_string = false;
+
+    while i < limit {
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if block_comment_depth > 0 {
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                block_comment_depth += 1;
+                i += 2;
+                continue;
+            }
+            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                block_comment_depth -= 1;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if in_string {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            block_comment_depth = 1;
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    in_line_comment || block_comment_depth > 0 || in_string
+}
+
 /// Surgically replaces ONLY the body of `target_fn` inside `source` while keeping every
 /// surrounding function, struct, `spec fn`, `requires`, and `ensures` clause 100% verbatim.
 /// Prevents LLM spec tampering and large-file truncation.
@@ -592,18 +666,22 @@ pub fn patch_verus_fn_body(
     target_fn: &str,
     new_body_inner: &str,
 ) -> Result<String> {
-    // Locate `fn <target_fn>` followed by its opening `{` and balanced closing `}`
+    // Locate `fn <target_fn>` outside comments/strings followed by its opening `{` and balanced closing `}`
     let needle = format!("fn {target_fn}");
     let bytes = original_source.as_bytes();
     let mut search_from = 0usize;
     while let Some(rel) = original_source[search_from..].find(&needle) {
         let pos = search_from + rel;
         let after_idx = pos + needle.len();
+        let prev_ok = pos == 0
+            || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_');
         let next_ch = original_source[after_idx..].chars().next();
-        let valid_boundary = matches!(
-            next_ch,
-            Some('(') | Some('<') | Some(' ') | Some('\t') | Some('\n') | Some('\r')
-        );
+        let valid_boundary = prev_ok
+            && matches!(
+                next_ch,
+                Some('(') | Some('<') | Some(' ') | Some('\t') | Some('\n') | Some('\r')
+            )
+            && !is_inside_comment_or_string(original_source, pos);
         if !valid_boundary {
             search_from = after_idx;
             continue;
@@ -637,7 +715,7 @@ pub fn patch_verus_fn_body(
                 continue;
             }
             if in_string {
-                if b == b'\\' {
+                if b == b'\\' && i + 1 < bytes.len() {
                     i += 2;
                     continue;
                 }
@@ -982,5 +1060,30 @@ verus! {
         assert!(patched.contains("requires a >= 0,"));
         assert!(patched.contains("ensures a + b == b + a,"));
         assert!(patched.contains("assert(a + b == b + a);"));
+    }
+
+    #[test]
+    fn patch_verus_fn_body_ignores_comment_mentions_and_extracts_nested_mod_types() {
+        let orig = r#"
+use vstd::prelude::*;
+// fn lemma_add() { fake }
+verus! {
+    mod inner {
+        pub struct Secret { pub x: u64 }
+        pub const LIMIT: usize = 16;
+    }
+    pub proof fn lemma_add(a: int, b: int)
+        ensures a + b == b + a,
+    {
+    }
+}
+"#;
+        let patched = patch_verus_fn_body(orig, "lemma_add", "assert(a + b == b + a);").unwrap();
+        assert!(patched.contains("// fn lemma_add() { fake }"));
+        assert!(patched.contains("assert(a + b == b + a);"));
+
+        let defs = extract_verus_type_defs(orig).unwrap();
+        assert!(defs.iter().any(|(k, n, _)| k == "struct" && n == "Secret"));
+        assert!(defs.iter().any(|(k, n, _)| k == "const" && n == "LIMIT"));
     }
 }

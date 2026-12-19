@@ -1,8 +1,8 @@
+use crate::backends::run_cmd_with_timeout;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::process::Command;
-use std::time::Instant;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MiriReport {
@@ -12,48 +12,43 @@ pub struct MiriReport {
     pub summary: String,
 }
 
-fn build_cargo_path_env() -> String {
-    let home = std::env::var("HOME").unwrap_or_default();
-    let cargo_bin = format!("{home}/.cargo/bin");
-    let current = std::env::var("PATH").unwrap_or_default();
-    if current.split(':').any(|p| p == cargo_bin) {
-        current
-    } else {
-        format!("{cargo_bin}:{current}")
-    }
-}
-
 /// 0-token local pre-filter: runs `cargo +nightly miri test` if Miri is installed,
 /// falling back cleanly to `cargo test` to falsify broken invariants in milliseconds
-/// before spending any SMT solver time or LLM tokens.
+/// before spending any SMT solver time or LLM tokens. Enforces a wall-clock timeout
+/// with Unix process-group cleanup (`KERNALITH_MIRI_TIMEOUT_SECS`, default 60s).
 pub fn run_miri_prefilter(manifest_path: &Path) -> Result<MiriReport> {
-    let started = Instant::now();
-    let path_env = build_cargo_path_env();
+    let timeout_secs: u64 = std::env::var("KERNALITH_MIRI_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(60);
 
-    let miri_check = Command::new("cargo")
-        .env("PATH", &path_env)
-        .args(["+nightly", "miri", "--version"])
-        .output();
+    let mut miri_probe = Command::new("cargo");
+    miri_probe.args(["+nightly", "miri", "--version"]);
+    let has_miri = matches!(
+        run_cmd_with_timeout(&mut miri_probe, 10, "probe miri"),
+        Ok((Some(st), _, _, _)) if st.success()
+    );
 
-    let has_miri = matches!(miri_check, Ok(out) if out.status.success());
-
-    let output = if has_miri {
-        Command::new("cargo")
-            .env("PATH", &path_env)
-            .args(["+nightly", "miri", "test", "--manifest-path"])
-            .arg(manifest_path)
-            .output()?
+    let mut cmd = Command::new("cargo");
+    if has_miri {
+        cmd.args(["+nightly", "miri", "test", "--manifest-path"])
+            .arg(manifest_path);
     } else {
-        Command::new("cargo")
-            .env("PATH", &path_env)
-            .args(["test", "--manifest-path"])
-            .arg(manifest_path)
-            .output()?
+        cmd.args(["test", "--manifest-path"]).arg(manifest_path);
+    }
+
+    let (status_opt, stdout, stderr, duration_ms) =
+        run_cmd_with_timeout(&mut cmd, timeout_secs, "Failed to run Miri/cargo pre-filter")?;
+
+    let Some(status) = status_opt else {
+        return Ok(MiriReport {
+            used_miri: has_miri,
+            passed: false,
+            duration_ms,
+            summary: format!("Pre-filter TIMEOUT after {timeout_secs}s"),
+        });
     };
 
-    let duration_ms = started.elapsed().as_millis();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
     let summary = format!("{stdout}\n{stderr}")
         .lines()
         .filter(|l| {
@@ -68,7 +63,7 @@ pub fn run_miri_prefilter(manifest_path: &Path) -> Result<MiriReport> {
 
     Ok(MiriReport {
         used_miri: has_miri,
-        passed: output.status.success(),
+        passed: status.success(),
         duration_ms,
         summary,
     })

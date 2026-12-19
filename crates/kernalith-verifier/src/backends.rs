@@ -89,7 +89,7 @@ pub struct ExternalBackendReport {
     pub raw_summary: String,
 }
 
-fn run_cmd_with_timeout(
+pub(crate) fn run_cmd_with_timeout(
     cmd: &mut Command,
     timeout_secs: u64,
     context_msg: &str,
