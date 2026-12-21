@@ -6,12 +6,13 @@ use kernalith_ast::{
 };
 use kernalith_mutate::generate_mutants;
 use kernalith_search::{
-    diagnose_kani_repair_hints, diagnose_verifast_repair_hints, diagnose_verus_repair_hints,
+    diagnose_esbmc_repair_hints, diagnose_flux_repair_hints, diagnose_kani_repair_hints,
+    diagnose_kmir_repair_hints, diagnose_verifast_repair_hints, diagnose_verus_repair_hints,
     VstdIndex,
 };
 use kernalith_verifier::{
-    run_flux, run_kani, run_kani_verify_std, run_refinement_checker, run_rust_security_audit,
-    run_verifast, run_verus,
+    probe_ecosystem, run_esbmc, run_flux, run_kani, run_kani_verify_std, run_kmir,
+    run_refinement_checker, run_rust_security_audit, run_verifast, run_verus,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -250,11 +251,11 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "kernalith_diagnose_repair",
-            "description": "Translate raw Verus, VeriFast, or Kani compiler/solver errors into surgical AutoVerus/VeruSAGE-grade repair hints.",
+            "description": "Translate raw Verus, VeriFast, Kani, ESBMC, KMIR, or Flux compiler/solver errors into surgical repair hints.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "backend": { "type": "string", "enum": ["verus", "verifast", "kani"], "description": "Target verifier backend" },
+                    "backend": { "type": "string", "enum": ["verus", "verifast", "kani", "esbmc", "kmir", "flux"], "description": "Target verifier backend" },
                     "diagnostic": { "type": "string", "description": "Raw error output from the verifier" }
                 },
                 "required": ["backend", "diagnostic"]
@@ -294,6 +295,40 @@ fn tool_definitions() -> Value {
                     "source_file": { "type": "string", "description": "Optional path to source .rs file to verify hash binding" }
                 },
                 "required": ["cert_path"]
+            }
+        },
+        {
+            "name": "kernalith_verify_esbmc",
+            "description": "Run ESBMC v8.8+ directly against a Kani-generated CBMC GOTO binary (matching verify-rust-std/scripts/run-esbmc.sh) with structured repair hints.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "binary": { "type": "string", "description": "Absolute path to CBMC GOTO .out binary" },
+                    "function": { "type": "string", "description": "Function entrypoint symbol" }
+                },
+                "required": ["binary", "function"]
+            }
+        },
+        {
+            "name": "kernalith_verify_kmir",
+            "description": "Run KMIR symbolic Rust MIR verification script (native or Docker runtimeverificationinc/kmir).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "script": { "type": "string", "description": "Absolute path to KMIR proof script" },
+                    "negative": { "type": "boolean", "description": "Whether to run negative KMIR tests (--negative)" }
+                },
+                "required": ["script"]
+            }
+        },
+        {
+            "name": "kernalith_ecosystem",
+            "description": "Query Kernalith's catalog of verified GitHub Rust formal verification repos (Kani, VeriFast, Verus, ESBMC, KMIR, Flux, RAPx, Creusot, Aeneas, Hax, etc.) and their local availability.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "category": { "type": "string", "description": "Optional category filter (verify-rust-std-ci, deductive-verifiers, mir-extractors, ub-and-static-analysis, proof-synthesis, testing-and-supply-chain)" }
+                }
             }
         }
     ])
@@ -428,7 +463,12 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
                 "verus" => diagnose_verus_repair_hints(diagnostic),
                 "verifast" => diagnose_verifast_repair_hints(diagnostic),
                 "kani" => diagnose_kani_repair_hints(diagnostic),
-                other => anyhow::bail!("Unsupported backend `{other}` (use verus, verifast, or kani)"),
+                "esbmc" => diagnose_esbmc_repair_hints(diagnostic),
+                "kmir" => diagnose_kmir_repair_hints(diagnostic),
+                "flux" => diagnose_flux_repair_hints(diagnostic),
+                other => anyhow::bail!(
+                    "Unsupported backend `{other}` (use verus, verifast, kani, esbmc, kmir, or flux)"
+                ),
             };
             Ok(json!({
                 "backend": backend,
@@ -454,6 +494,29 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
             let source_file = args["source_file"].as_str().map(Path::new);
             let report = verify_certificate(Path::new(cert_path), source_file, None)?;
             Ok(serde_json::to_value(report)?)
+        }
+        "kernalith_verify_esbmc" => {
+            let binary = args["binary"].as_str().unwrap_or("");
+            let function = args["function"].as_str().unwrap_or("");
+            let report = run_esbmc(Path::new(binary), function, &[])?;
+            let hints = diagnose_esbmc_repair_hints(&report.raw_summary);
+            Ok(json!({ "report": report, "repair_hints": hints }))
+        }
+        "kernalith_verify_kmir" => {
+            let script = args["script"].as_str().unwrap_or("");
+            let negative = args["negative"].as_bool().unwrap_or(false);
+            let report = run_kmir(Path::new(script), negative, &[])?;
+            let hints = diagnose_kmir_repair_hints(&report.raw_summary);
+            Ok(json!({ "report": report, "repair_hints": hints }))
+        }
+        "kernalith_ecosystem" => {
+            let category = args["category"].as_str();
+            let items = probe_ecosystem(category);
+            Ok(json!({
+                "total": items.len(),
+                "installed": items.iter().filter(|i| i.installed_locally).count(),
+                "repositories": items,
+            }))
         }
         _ => anyhow::bail!("Unknown MCP tool `{name}`"),
     }

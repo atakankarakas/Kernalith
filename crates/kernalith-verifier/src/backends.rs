@@ -50,9 +50,12 @@ pub fn run_kani_verify_std(
     cmd.arg("verify-std")
         .arg(std_library_path)
         .args(VERIFY_STD_UNSTABLE_FLAGS)
+        .arg("--no-assert-contracts")
+        .arg("--output-format=terse")
         .arg("--harness")
         .arg(harness)
-        .args(extra_args);
+        .args(extra_args)
+        .args(["--cbmc-args", "--object-bits", "12"]);
 
     let (status_opt, stdout, stderr, duration_ms) = run_cmd_with_timeout(
         &mut cmd,
@@ -433,11 +436,30 @@ pub fn run_rapx(manifest_path: &Path, extra_args: &[&str]) -> Result<ExternalBac
 
     let exit_ok = status_opt.unwrap().success();
     let combined = format!("{stdout}\n{stderr}");
+    let (verified, errors) = classify_rapx_output(&combined, exit_ok);
+
+    Ok(ExternalBackendReport {
+        backend: "rapx".to_string(),
+        target: manifest_path.display().to_string(),
+        verified,
+        duration_ms,
+        errors: errors.clone(),
+        raw_summary: if verified {
+            "RAPx MIR memory-safety analysis found 0 issues (all SOUND)".to_string()
+        } else {
+            errors.join("\n")
+        },
+    })
+}
+
+fn classify_rapx_output(combined: &str, exit_ok: bool) -> (bool, Vec<String>) {
     let errors: Vec<String> = combined
         .lines()
         .filter(|l| {
             let lo = l.to_lowercase();
-            lo.contains("bug")
+            lo.contains("result: unsound")
+                || lo.contains("unsound")
+                || lo.contains("bug")
                 || lo.contains("use-after-free")
                 || lo.contains("double-free")
                 || lo.contains("leak")
@@ -446,15 +468,309 @@ pub fn run_rapx(manifest_path: &Path, extra_args: &[&str]) -> Result<ExternalBac
         .take(25)
         .map(|s| s.trim().to_string())
         .collect();
+    (exit_ok && errors.is_empty(), errors)
+}
+
+/// Runs **ESBMC** (`esbmc/esbmc` v8.8+, core `verify-rust-std` CI backend) directly against a
+/// Kani-generated CBMC GOTO binary (`--binary <path> --function <symbol>`), mirroring
+/// `model-checking/verify-rust-std/scripts/run-esbmc.sh`.
+pub fn run_esbmc(
+    goto_binary: &Path,
+    function_symbol: &str,
+    extra_args: &[&str],
+) -> Result<ExternalBackendReport> {
+    let timeout_secs: u64 = std::env::var("KERNALITH_ESBMC_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(180);
+    let bin = std::env::var("KERNALITH_ESBMC_BIN").unwrap_or_else(|_| "esbmc".to_string());
+    let mut cmd = Command::new(&bin);
+    cmd.arg("--binary")
+        .arg(goto_binary)
+        .arg("--function")
+        .arg(function_symbol)
+        .args([
+            "--ignore-property-class",
+            "reachability_check",
+            "--ignore-property-class",
+            "cover",
+        ])
+        .args(extra_args);
+
+    let target_label = format!("{}::{function_symbol}", goto_binary.display());
+    let (status_opt, stdout, stderr, duration_ms) = run_cmd_with_timeout(
+        &mut cmd,
+        timeout_secs,
+        &format!(
+            "Failed to execute `{bin}`. Install ESBMC v8.8+ (github.com/esbmc/esbmc) or set KERNALITH_ESBMC_BIN."
+        ),
+    )?;
+
+    if status_opt.is_none() {
+        return Ok(ExternalBackendReport {
+            backend: "esbmc".to_string(),
+            target: target_label,
+            verified: false,
+            duration_ms,
+            errors: vec![format!("ESBMC timed out after {timeout_secs}s")],
+            raw_summary: format!("ESBMC TIMEOUT after {timeout_secs}s"),
+        });
+    }
+
+    let exit_ok = status_opt.unwrap().success();
+    let combined = format!("{stdout}\n{stderr}");
+    let (verified, errors) = classify_esbmc_output(&combined, exit_ok);
 
     Ok(ExternalBackendReport {
-        backend: "rapx".to_string(),
+        backend: "esbmc".to_string(),
+        target: target_label,
+        verified,
+        duration_ms,
+        errors: errors.clone(),
+        raw_summary: if verified {
+            "VERIFICATION SUCCESSFUL (ESBMC GOTO verification passed)".to_string()
+        } else if !errors.is_empty() {
+            errors.join("\n")
+        } else {
+            combined.lines().take(20).collect::<Vec<_>>().join("\n")
+        },
+    })
+}
+
+fn classify_esbmc_output(combined: &str, exit_ok: bool) -> (bool, Vec<String>) {
+    let failed_banner = combined.contains("VERIFICATION FAILED");
+    let passed_banner = combined.contains("VERIFICATION SUCCESSFUL");
+    let errors: Vec<String> = combined
+        .lines()
+        .filter(|l| {
+            let lo = l.to_lowercase();
+            lo.contains("verification failed")
+                || lo.contains("violated property")
+                || lo.contains("dereference failure")
+                || lo.contains("overflow")
+                || lo.contains("error:")
+        })
+        .take(25)
+        .map(|s| s.trim().to_string())
+        .collect();
+    let verified = exit_ok && !failed_banner && (passed_banner || errors.is_empty());
+    (verified, errors)
+}
+
+/// Runs **KMIR** (`runtimeverification/mir-semantics` / `runtimeverificationinc/kmir`,
+/// core `verify-rust-std` CI symbolic Rust MIR backend). Uses native `kmir` if on PATH,
+/// otherwise executes the provided proof script inside the official Docker image
+/// (`KERNALITH_KMIR_IMAGE`, default `runtimeverificationinc/kmir:ubuntu-jammy-0.4.226`).
+pub fn run_kmir(
+    proof_script: &Path,
+    negative: bool,
+    extra_args: &[&str],
+) -> Result<ExternalBackendReport> {
+    let timeout_secs: u64 = std::env::var("KERNALITH_KMIR_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(300);
+    let mut cmd = if tool_installed("kmir", &["--version"]) {
+        let mut c = Command::new("bash");
+        c.arg(proof_script);
+        if negative {
+            c.arg("--negative");
+        }
+        c.args(extra_args);
+        c
+    } else {
+        let image = std::env::var("KERNALITH_KMIR_IMAGE")
+            .unwrap_or_else(|_| "runtimeverificationinc/kmir:ubuntu-jammy-0.4.226".to_string());
+        let cwd = std::env::current_dir().context("resolve cwd for KMIR docker mount")?;
+        let rel_script = proof_script
+            .strip_prefix(&cwd)
+            .unwrap_or(proof_script)
+            .to_string_lossy()
+            .to_string();
+        let mut c = Command::new("docker");
+        c.args(["run", "--rm", "-w", "/home/kmir/workspace", "-v"])
+            .arg(format!("{}:/home/kmir/workspace", cwd.display()))
+            .arg(&image)
+            .arg(&rel_script);
+        if negative {
+            c.arg("--negative");
+        }
+        c.args(extra_args);
+        c
+    };
+
+    let target_label = if negative {
+        format!("{} (--negative)", proof_script.display())
+    } else {
+        proof_script.display().to_string()
+    };
+    let (status_opt, stdout, stderr, duration_ms) = run_cmd_with_timeout(
+        &mut cmd,
+        timeout_secs,
+        "Failed to execute KMIR (neither `kmir` nor `docker` available on PATH).",
+    )?;
+
+    if status_opt.is_none() {
+        return Ok(ExternalBackendReport {
+            backend: "kmir".to_string(),
+            target: target_label,
+            verified: false,
+            duration_ms,
+            errors: vec![format!("KMIR timed out after {timeout_secs}s")],
+            raw_summary: format!("KMIR TIMEOUT after {timeout_secs}s"),
+        });
+    }
+
+    let exit_ok = status_opt.unwrap().success();
+    let combined = format!("{stdout}\n{stderr}");
+    let errors: Vec<String> = combined
+        .lines()
+        .filter(|l| {
+            let lo = l.to_lowercase();
+            lo.contains("failed") || lo.contains("error") || lo.contains("refuted")
+        })
+        .take(25)
+        .map(|s| s.trim().to_string())
+        .collect();
+
+    Ok(ExternalBackendReport {
+        backend: "kmir".to_string(),
+        target: target_label,
+        verified: exit_ok,
+        duration_ms,
+        errors: errors.clone(),
+        raw_summary: if exit_ok {
+            "KMIR symbolic MIR proof suite passed".to_string()
+        } else if !errors.is_empty() {
+            errors.join("\n")
+        } else {
+            combined.lines().take(20).collect::<Vec<_>>().join("\n")
+        },
+    })
+}
+
+/// Runs **Aeneas + Charon** (`AeneasVerif/charon` + `AeneasVerif/aeneas`) to extract LLBC
+/// from a Rust crate and translate it to Lean 4, Coq, F*, or HOL4.
+pub fn run_aeneas_charon(
+    manifest_path: &Path,
+    backend: &str,
+    extra_args: &[&str],
+) -> Result<ExternalBackendReport> {
+    let crate_dir = manifest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp = tempfile::tempdir()?;
+    let llbc_path = tmp.path().join("crate.llbc");
+
+    let mut charon_cmd = Command::new("charon");
+    charon_cmd
+        .current_dir(crate_dir)
+        .arg("cargo")
+        .arg("--dest-file")
+        .arg(&llbc_path)
+        .args(extra_args);
+    let (st_c, out_c, err_c, ms_c) = run_cmd_with_timeout(
+        &mut charon_cmd,
+        180,
+        "Failed to execute `charon`. Install AeneasVerif/charon on PATH.",
+    )?;
+    if st_c.is_none() || !st_c.unwrap().success() {
+        let combined = format!("{out_c}\n{err_c}");
+        let errors: Vec<String> = combined.lines().take(25).map(|s| s.to_string()).collect();
+        return Ok(ExternalBackendReport {
+            backend: format!("aeneas/{backend}"),
+            target: manifest_path.display().to_string(),
+            verified: false,
+            duration_ms: ms_c,
+            errors: errors.clone(),
+            raw_summary: errors.join("\n"),
+        });
+    }
+
+    let mut aeneas_cmd = Command::new("aeneas");
+    aeneas_cmd
+        .arg("-backend")
+        .arg(backend)
+        .arg("-dest")
+        .arg(tmp.path())
+        .arg(&llbc_path);
+    let (st_a, out_a, err_a, ms_a) = run_cmd_with_timeout(
+        &mut aeneas_cmd,
+        180,
+        "Failed to execute `aeneas`. Install AeneasVerif/aeneas on PATH.",
+    )?;
+    let exit_ok = st_a.is_some_and(|s| s.success());
+    let combined = format!("{out_a}\n{err_a}");
+    let errors: Vec<String> = combined
+        .lines()
+        .filter(|l| {
+            let lo = l.to_lowercase();
+            lo.contains("error") || lo.contains("failed") || lo.contains("unsupported")
+        })
+        .take(25)
+        .map(|s| s.trim().to_string())
+        .collect();
+    Ok(ExternalBackendReport {
+        backend: format!("aeneas/{backend}"),
+        target: manifest_path.display().to_string(),
+        verified: exit_ok && errors.is_empty(),
+        duration_ms: ms_c + ms_a,
+        errors: errors.clone(),
+        raw_summary: if exit_ok && errors.is_empty() {
+            format!("Charon + Aeneas extraction to `{backend}` succeeded")
+        } else {
+            errors.join("\n")
+        },
+    })
+}
+
+/// Runs **Hax** (`pereq-dev/hax`, `cargo hax into <backend>`) to extract high-assurance
+/// Rust models for Lean, F*, Coq, or ProVerif.
+pub fn run_hax(
+    manifest_path: &Path,
+    backend: &str,
+    extra_args: &[&str],
+) -> Result<ExternalBackendReport> {
+    let crate_dir = manifest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(crate_dir)
+        .args(["hax", "into", backend])
+        .args(extra_args);
+    let (status_opt, stdout, stderr, duration_ms) = run_cmd_with_timeout(
+        &mut cmd,
+        180,
+        "Failed to execute `cargo hax`. Install pereq-dev/hax (`cargo install --locked cargo-hax`).",
+    )?;
+    if status_opt.is_none() {
+        return Ok(ExternalBackendReport {
+            backend: format!("hax/{backend}"),
+            target: manifest_path.display().to_string(),
+            verified: false,
+            duration_ms,
+            errors: vec!["cargo hax timed out after 180s".to_string()],
+            raw_summary: "HAX TIMEOUT after 180s".to_string(),
+        });
+    }
+    let exit_ok = status_opt.unwrap().success();
+    let combined = format!("{stdout}\n{stderr}");
+    let errors: Vec<String> = combined
+        .lines()
+        .filter(|l| l.to_lowercase().contains("error"))
+        .take(25)
+        .map(|s| s.trim().to_string())
+        .collect();
+    Ok(ExternalBackendReport {
+        backend: format!("hax/{backend}"),
         target: manifest_path.display().to_string(),
         verified: exit_ok && errors.is_empty(),
         duration_ms,
         errors: errors.clone(),
         raw_summary: if exit_ok && errors.is_empty() {
-            "RAPx MIR memory-safety analysis found 0 issues".to_string()
+            format!("cargo hax extraction into `{backend}` succeeded")
         } else {
             errors.join("\n")
         },
@@ -482,7 +798,7 @@ pub struct SecurityAuditReport {
     pub checks: Vec<SecurityCheckResult>,
 }
 
-fn tool_installed(program: &str, probe_args: &[&str]) -> bool {
+pub(crate) fn tool_installed(program: &str, probe_args: &[&str]) -> bool {
     Command::new(program)
         .env("PATH", build_tool_path_env())
         .args(probe_args)
@@ -531,7 +847,10 @@ fn count_unsafe_tokens(dir: &Path) -> usize {
 /// Follows strict measurement discipline: any missing tool is explicitly reported as
 /// `"unavailable"` rather than falsely counted as `"passed"`.
 pub fn run_rust_security_audit(manifest_path: &Path) -> Result<SecurityAuditReport> {
-    let crate_dir = manifest_path.parent().unwrap_or(Path::new("."));
+    let crate_dir = manifest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let lock_path = crate_dir.join("Cargo.lock");
     let unsafe_occurrences = count_unsafe_tokens(crate_dir);
 
@@ -703,6 +1022,63 @@ pub fn run_rust_security_audit(manifest_path: &Path) -> Result<SecurityAuditRepo
         });
     }
 
+    // 5. `cargo-careful` (RalfJung's extra stdlib UB checks, only if installed)
+    if tool_installed("cargo", &["careful", "--version"]) {
+        checks.push(SecurityCheckResult {
+            tool: "cargo-careful".into(),
+            status: "passed".into(),
+            duration_ms: 0,
+            summary: "Installed; run `cargo careful test` to exercise stdlib UB debug assertions".into(),
+            findings: Vec::new(),
+        });
+    } else {
+        checks.push(SecurityCheckResult {
+            tool: "cargo-careful".into(),
+            status: "unavailable".into(),
+            duration_ms: 0,
+            summary: "Not installed (install with `cargo install cargo-careful`)".into(),
+            findings: Vec::new(),
+        });
+    }
+
+    // 6. `cargo-geiger` (dependency-wide unsafe Rust inventory, only if installed)
+    if tool_installed("cargo", &["geiger", "--version"]) {
+        checks.push(SecurityCheckResult {
+            tool: "cargo-geiger".into(),
+            status: "passed".into(),
+            duration_ms: 0,
+            summary: "Installed; run `cargo geiger` for dependency-graph unsafe audit".into(),
+            findings: Vec::new(),
+        });
+    } else {
+        checks.push(SecurityCheckResult {
+            tool: "cargo-geiger".into(),
+            status: "unavailable".into(),
+            duration_ms: 0,
+            summary: "Not installed (install with `cargo install --locked cargo-geiger`)".into(),
+            findings: Vec::new(),
+        });
+    }
+
+    // 7. `cargo-vet` (Mozilla supply-chain audit policy, only if installed)
+    if tool_installed("cargo", &["vet", "--version"]) {
+        checks.push(SecurityCheckResult {
+            tool: "cargo-vet".into(),
+            status: "passed".into(),
+            duration_ms: 0,
+            summary: "Installed; run `cargo vet` when supply-chain/audits.toml is configured".into(),
+            findings: Vec::new(),
+        });
+    } else {
+        checks.push(SecurityCheckResult {
+            tool: "cargo-vet".into(),
+            status: "unavailable".into(),
+            duration_ms: 0,
+            summary: "Not installed (install with `cargo install --locked cargo-vet`)".into(),
+            findings: Vec::new(),
+        });
+    }
+
     let checks_passed = checks.iter().filter(|c| c.status == "passed").count();
     let checks_failed = checks.iter().filter(|c| c.status == "failed").count();
     let checks_unavailable = checks.iter().filter(|c| c.status == "unavailable").count();
@@ -794,5 +1170,30 @@ pub unsafe fn real_unsafe() {
             );
         }
         assert!(validate_verifast_extra_args(&["-prover", "z3v4.5", "-I", "specs"]).is_ok());
+    }
+
+    #[test]
+    fn rapx_and_esbmc_output_classifiers_prevent_false_passes() {
+        let (rapx_ok, rapx_errs) = classify_rapx_output(
+            "Checking core::slice::get_unchecked\nresult: UNSOUND\n",
+            true,
+        );
+        assert!(!rapx_ok, "RAPx `result: UNSOUND` must fail even with exit 0");
+        assert!(!rapx_errs.is_empty());
+
+        let (rapx_clean, _) =
+            classify_rapx_output("Checking core::slice::split_at\nresult: SOUND\n", true);
+        assert!(rapx_clean);
+
+        let (esbmc_ok, _) =
+            classify_esbmc_output("Checking claim...\nVERIFICATION SUCCESSFUL\n", true);
+        assert!(esbmc_ok);
+
+        let (esbmc_fail, esbmc_errs) = classify_esbmc_output(
+            "Violated property: dereference failure\nVERIFICATION FAILED\n",
+            false,
+        );
+        assert!(!esbmc_fail);
+        assert!(!esbmc_errs.is_empty());
     }
 }

@@ -14,14 +14,16 @@ use kernalith_ast::{
 use kernalith_mutate::{generate_mutants, generate_verus_exec_mutants};
 use kernalith_search::{
     build_cegis_prompt, build_verus_cegis_prompt, compute_spec_fingerprint,
-    crossover_verus_candidates, diagnose_kani_repair_hints, diagnose_verifast_repair_hints,
+    crossover_verus_candidates, diagnose_esbmc_repair_hints, diagnose_flux_repair_hints,
+    diagnose_kani_repair_hints, diagnose_kmir_repair_hints, diagnose_verifast_repair_hints,
     diagnose_verus_repair_hints, run_tier0_verus_parallel, LlmClient, LlmConfig, ProofMemory,
     ProofSearchTree, ProofTactic, SearchConfig, VerifiedTrajectory, VstdIndex,
 };
 use kernalith_verifier::{
-    cache::CachedOutcome, run_creusot, run_flux, run_kani, run_kani_verify_std,
-    run_miri_prefilter, run_rapx, run_refinement_checker, run_rust_security_audit, run_verifast,
-    run_verus, run_verus_with_opts, KaniStatus, ProofCache,
+    cache::CachedOutcome, probe_ecosystem, run_aeneas_charon, run_creusot, run_esbmc, run_flux,
+    run_hax, run_kani, run_kani_verify_std, run_kmir, run_miri_prefilter, run_rapx,
+    run_refinement_checker, run_rust_security_audit, run_verifast, run_verus, run_verus_with_opts,
+    KaniStatus, ProofCache,
 };
 use rayon::prelude::*;
 use std::fs;
@@ -67,6 +69,9 @@ enum Commands {
         /// Forbid `unsafe` blocks inside proof harnesses
         #[arg(long)]
         forbid_unsafe_in_proofs: bool,
+        /// Enforce strict `verify-rust-std` maintainer rubric (KRN-014 cfg body swaps, KRN-015 orphaned contracts as Error, KRN-016 trivial contracts)
+        #[arg(long)]
+        strict_std: bool,
         /// Optional JSON pin manifest to verify trusted file SHA-256 hashes & keyword counts (directory mode)
         #[arg(long)]
         pin_manifest: Option<PathBuf>,
@@ -138,6 +143,59 @@ enum Commands {
         /// Harness filter name
         #[arg(long)]
         harness: String,
+        /// Enable Kani `-Z uninit-checks` (matches `verify-rust-std` #775)
+        #[arg(long)]
+        uninit_checks: bool,
+        /// Enable Kani `-Z valid-value-checks` (matches `verify-rust-std` #777)
+        #[arg(long)]
+        valid_value_checks: bool,
+    },
+
+    /// Run ESBMC v8.8+ directly on a Kani-generated CBMC GOTO binary (matches `verify-rust-std/scripts/run-esbmc.sh`)
+    VerifyEsbmc {
+        /// Path to Kani-generated `.out` CBMC GOTO binary
+        #[arg(long)]
+        binary: PathBuf,
+        /// Mangled or unmangled function entrypoint symbol (`--function`)
+        #[arg(long)]
+        function: String,
+    },
+
+    /// Run KMIR symbolic Rust MIR verification script (native or Docker `runtimeverificationinc/kmir`)
+    VerifyKmir {
+        /// Path to KMIR proof runner script (e.g. `kmir-proofs/0011-floats-ints/run-proofs.sh`)
+        #[arg(long)]
+        script: PathBuf,
+        /// Run negative KMIR test suite (`--negative`)
+        #[arg(long)]
+        negative: bool,
+    },
+
+    /// Run Charon + Aeneas extraction to Lean 4, Coq, F*, or HOL4
+    VerifyAeneas {
+        /// Path to Cargo.toml
+        #[arg(long)]
+        manifest_path: PathBuf,
+        /// Target theorem prover backend (`lean`, `coq`, `fstar`, `hol4`)
+        #[arg(long, default_value = "lean")]
+        backend: String,
+    },
+
+    /// Run Hax (`cargo hax into <backend>`) extraction to Lean, F*, Coq, or ProVerif
+    VerifyHax {
+        /// Path to Cargo.toml
+        #[arg(long)]
+        manifest_path: PathBuf,
+        /// Target extraction backend (`lean`, `fstar`, `coq`, `proverif`)
+        #[arg(long, default_value = "lean")]
+        backend: String,
+    },
+
+    /// List verified GitHub Rust formal-verification ecosystem repos and live local installation status
+    Ecosystem {
+        /// Optional category filter (`verify-rust-std-ci`, `deductive-verifiers`, `mir-extractors`, `ub-and-static-analysis`, `proof-synthesis`, `testing-and-supply-chain`)
+        #[arg(long)]
+        category: Option<String>,
     },
 
     /// Run VeriFast for Rust (approved `verify-rust-std` separation-logic verifier)
@@ -190,9 +248,9 @@ enum Commands {
         max_chars: usize,
     },
 
-    /// Translate raw Verus, VeriFast, or Kani errors into AutoVerus/VeruSAGE repair hints
+    /// Translate raw Verus, VeriFast, Kani, ESBMC, KMIR, or Flux errors into concrete repair hints
     Diagnose {
-        /// Target verifier backend (`verus`, `verifast`, or `kani`)
+        /// Target verifier backend (`verus`, `verifast`, `kani`, `esbmc`, `kmir`, or `flux`)
         #[arg(long, default_value = "verus")]
         backend: String,
         /// Raw diagnostic text from the verifier
@@ -333,7 +391,7 @@ enum Commands {
         pubkey: Option<String>,
     },
 
-    /// Start Kernalith's JSON-RPC 2.0 MCP Proof Gate stdio server (14 tools)
+    /// Start Kernalith's JSON-RPC 2.0 MCP Proof Gate stdio server (17 tools)
     Mcp,
 }
 
@@ -432,27 +490,37 @@ fn current_git_commit() -> Option<String> {
 
 fn cmd_doctor(json_out: bool) -> Result<()> {
     let vstd_idx = VstdIndex::load_or_build(&std::env::current_dir()?);
+    let (vstd_cnt, vf_cnt) = vstd_idx.count_by_backend();
     let checks = vec![
         ("rustc", check_tool("rustc", &["--version"])),
         ("cargo", check_tool("cargo", &["--version"])),
         ("kani", check_tool("cargo", &["kani", "--version"])),
         ("verus", check_tool("verus", &["--version"])),
         ("z3", check_tool("z3", &["--version"])),
+        ("cvc5", check_tool("cvc5", &["--version"])),
         ("miri", check_tool("cargo", &["+nightly", "miri", "--version"])),
         ("verifast", check_tool("verifast", &["-version"])),
         ("ref-chk", check_tool("refinement-checker", &["--version"])),
+        ("esbmc", check_tool("esbmc", &["--version"])),
+        ("kmir", check_tool("kmir", &["--version"])),
         ("flux", check_tool("cargo", &["flux", "--version"])),
         ("creusot", check_tool("cargo", &["creusot", "--version"])),
         ("rapx", check_tool("cargo", &["rapx", "--version"])),
+        ("charon", check_tool("charon", &["--version"])),
+        ("aeneas", check_tool("aeneas", &["--version"])),
+        ("hax", check_tool("cargo", &["hax", "--version"])),
         ("audit", check_tool("cargo", &["audit", "--version"])),
         ("deny", check_tool("cargo", &["deny", "--version"])),
+        ("careful", check_tool("cargo", &["careful", "--version"])),
+        ("geiger", check_tool("cargo", &["geiger", "--version"])),
+        ("vet", check_tool("cargo", &["vet", "--version"])),
         ("mutants", check_tool("cargo", &["mutants", "--version"])),
         ("ollama", check_tool("ollama", &["--version"])),
         (
-            "vstd-idx",
+            "lemma-idx",
             (
                 !vstd_idx.is_empty(),
-                format!("{} official vstd lemmas indexed", vstd_idx.len()),
+                format!("{vstd_cnt} Verus vstd + {vf_cnt} VeriFast .rsspec lemmas indexed"),
             ),
         ),
     ];
@@ -511,6 +579,7 @@ fn cmd_slice(
 fn cmd_gate(
     file: &Path,
     forbid_unsafe: bool,
+    strict_std: bool,
     pin_manifest: Option<&Path>,
     write_pin_manifest: Option<&Path>,
     json_out: bool,
@@ -569,6 +638,7 @@ fn cmd_gate(
         .with_context(|| format!("Failed to read {}", file.display()))?;
     let policy = GatePolicy {
         forbid_unsafe_in_proofs: forbid_unsafe,
+        strict_verify_std_contracts: strict_std,
         ..GatePolicy::default()
     };
     let report = audit_source(&src, &policy)?;
@@ -926,8 +996,21 @@ fn cmd_verify(
     Ok(())
 }
 
-fn cmd_verify_std(std_path: &Path, harness: &str, json_out: bool) -> Result<()> {
-    let report = run_kani_verify_std(std_path, harness, &[])?;
+fn cmd_verify_std(
+    std_path: &Path,
+    harness: &str,
+    uninit_checks: bool,
+    valid_value_checks: bool,
+    json_out: bool,
+) -> Result<()> {
+    let mut extra = Vec::new();
+    if uninit_checks {
+        extra.extend(["-Z", "uninit-checks"]);
+    }
+    if valid_value_checks {
+        extra.extend(["-Z", "valid-value-checks"]);
+    }
+    let report = run_kani_verify_std(std_path, harness, &extra)?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -2068,7 +2151,12 @@ fn cmd_diagnose(backend: &str, diagnostic: &str, json_out: bool) -> Result<()> {
         "verus" => diagnose_verus_repair_hints(diagnostic),
         "verifast" => diagnose_verifast_repair_hints(diagnostic),
         "kani" => diagnose_kani_repair_hints(diagnostic),
-        other => bail!("Unsupported backend `{other}` (use verus, verifast, or kani)"),
+        "esbmc" => diagnose_esbmc_repair_hints(diagnostic),
+        "kmir" => diagnose_kmir_repair_hints(diagnostic),
+        "flux" => diagnose_flux_repair_hints(diagnostic),
+        other => bail!(
+            "Unsupported backend `{other}` (use verus, verifast, kani, esbmc, kmir, or flux)"
+        ),
     };
     if json_out {
         println!(
@@ -2138,6 +2226,39 @@ fn cmd_external_cargo_backend(
     Ok(())
 }
 
+fn cmd_ecosystem(category: Option<&str>, json_out: bool) -> Result<()> {
+    let items = probe_ecosystem(category);
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "total": items.len(),
+                "installed": items.iter().filter(|i| i.installed_locally).count(),
+                "repositories": items,
+            }))?
+        );
+    } else {
+        let installed = items.iter().filter(|i| i.installed_locally).count();
+        println!(
+            "Kernalith Rust Verification GitHub Ecosystem ({} repos tracked, {} local tools available)\n",
+            items.len(),
+            installed
+        );
+        for item in &items {
+            let badge = if item.installed_locally {
+                "[LOCAL]"
+            } else {
+                "[REPO ]"
+            };
+            println!(
+                "  {badge} {:<20} ({:<36}) | {:<18} | {}",
+                item.id, item.github_repo, item.verify_rust_std_role, item.kernalith_integration
+            );
+        }
+    }
+    Ok(())
+}
+
 fn cmd_verify_cert(
     cert_path: &Path,
     file: Option<&Path>,
@@ -2179,11 +2300,13 @@ fn main() -> Result<()> {
         Commands::Gate {
             file,
             forbid_unsafe_in_proofs,
+            strict_std,
             pin_manifest,
             write_pin_manifest,
         } => cmd_gate(
             &file,
             forbid_unsafe_in_proofs,
+            strict_std,
             pin_manifest.as_deref(),
             write_pin_manifest.as_deref(),
             cli.json,
@@ -2224,7 +2347,35 @@ fn main() -> Result<()> {
             skip_gate,
             cli.json,
         ),
-        Commands::VerifyStd { std_path, harness } => cmd_verify_std(&std_path, &harness, cli.json),
+        Commands::VerifyStd {
+            std_path,
+            harness,
+            uninit_checks,
+            valid_value_checks,
+        } => cmd_verify_std(&std_path, &harness, uninit_checks, valid_value_checks, cli.json),
+        Commands::VerifyEsbmc { binary, function } => {
+            let rep = run_esbmc(&binary, &function, &[])?;
+            cmd_external_cargo_backend("ESBMC", rep, cli.json)
+        }
+        Commands::VerifyKmir { script, negative } => {
+            let rep = run_kmir(&script, negative, &[])?;
+            cmd_external_cargo_backend("KMIR", rep, cli.json)
+        }
+        Commands::VerifyAeneas {
+            manifest_path,
+            backend,
+        } => {
+            let rep = run_aeneas_charon(&manifest_path, &backend, &[])?;
+            cmd_external_cargo_backend("Aeneas", rep, cli.json)
+        }
+        Commands::VerifyHax {
+            manifest_path,
+            backend,
+        } => {
+            let rep = run_hax(&manifest_path, &backend, &[])?;
+            cmd_external_cargo_backend("Hax", rep, cli.json)
+        }
+        Commands::Ecosystem { category } => cmd_ecosystem(category.as_deref(), cli.json),
         Commands::VerifyVerifast { file } => cmd_verify_verifast(&file, cli.json),
         Commands::VerifyFlux { manifest_path } => cmd_verify_flux(&manifest_path, cli.json),
         Commands::RefinementCheck { original, verified } => {

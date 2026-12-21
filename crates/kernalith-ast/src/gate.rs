@@ -30,6 +30,10 @@ pub struct GatePolicy {
     pub forbid_external_body: bool,
     pub forbid_unverified_stubs: bool,
     pub forbid_early_return_guard: bool,
+    /// Enforces `verify-rust-std` maintainer checks (`KRN-014` cfg body swaps,
+    /// `KRN-015` orphaned/decorative contracts as Error, `KRN-016` trivial contracts).
+    #[serde(default)]
+    pub strict_verify_std_contracts: bool,
 }
 
 impl Default for GatePolicy {
@@ -41,6 +45,7 @@ impl Default for GatePolicy {
             forbid_external_body: true,
             forbid_unverified_stubs: true,
             forbid_early_return_guard: true,
+            strict_verify_std_contracts: false,
         }
     }
 }
@@ -55,6 +60,42 @@ pub struct GateReport {
 fn attr_is_kani_proof(attr: &Attribute) -> bool {
     let text = attr.to_token_stream().to_string().replace(' ', "");
     text.contains("kani::proof")
+}
+
+fn attr_proof_for_contract_target(attr: &Attribute) -> Option<String> {
+    let text = attr.to_token_stream().to_string().replace(' ', "");
+    let pos = text.find("kani::proof_for_contract(")?;
+    let rest = &text[pos + "kani::proof_for_contract(".len()..];
+    let end = rest.find(')')?;
+    let target = rest[..end].trim();
+    if target.is_empty() {
+        None
+    } else {
+        Some(target.to_string())
+    }
+}
+
+fn attr_has_contract(attr: &Attribute) -> bool {
+    let text = attr.to_token_stream().to_string().replace(' ', "");
+    text.contains("kani::requires(")
+        || text.contains("kani::ensures(")
+        || text.contains("safety::requires(")
+        || text.contains("safety::ensures(")
+}
+
+fn attr_has_trivial_false_requires(attr: &Attribute) -> bool {
+    let text = attr.to_token_stream().to_string().replace(' ', "");
+    text.contains("requires(false)")
+}
+
+fn attr_is_cfg_not_kani(attr: &Attribute) -> bool {
+    let text = attr.to_token_stream().to_string().replace(' ', "");
+    text.contains("cfg(not(kani))")
+}
+
+fn attr_is_cfg_kani(attr: &Attribute) -> bool {
+    let text = attr.to_token_stream().to_string().replace(' ', "");
+    text.contains("cfg(kani)")
 }
 
 fn attr_is_kani_should_panic(attr: &Attribute) -> bool {
@@ -176,6 +217,24 @@ impl<'ast, 'a> Visit<'ast> for FnAuditor<'a> {
             });
         }
 
+        // Rule KRN-016: Trivial `kani::loop_invariant(true)` vacuity
+        if callee.ends_with("loop_invariant")
+            && matches!(
+                node.args.first(),
+                Some(Expr::Lit(syn::ExprLit {
+                    lit: Lit::Bool(b),
+                    ..
+                })) if b.value
+            )
+        {
+            self.violations.push(GateViolation {
+                rule_id: "KRN-016".into(),
+                severity: Severity::Error,
+                function: self.fn_name.clone(),
+                message: "Trivial `loop_invariant(true)` detected: loop contract carries no inductive invariant.".into(),
+            });
+        }
+
         if callee == "assume" || callee.ends_with("::assume") {
             self.assume_count += 1;
             self.last_assume_pos = Some(self.seq_pos);
@@ -272,11 +331,45 @@ struct FileAuditor<'a> {
     policy: &'a GatePolicy,
     harnesses_checked: usize,
     violations: Vec<GateViolation>,
+    cfg_not_kani_fns: std::collections::BTreeSet<String>,
+    cfg_kani_fns: std::collections::BTreeSet<String>,
+    contracted_fns: Vec<String>,
+    proved_contract_targets: std::collections::BTreeSet<String>,
+}
+
+impl<'a> FileAuditor<'a> {
+    fn record_fn_contract_and_cfg_attrs(&mut self, fn_name: &str, attrs: &[Attribute]) {
+        let is_proof = attrs.iter().any(attr_is_kani_proof);
+        for attr in attrs {
+            if let Some(target) = attr_proof_for_contract_target(attr) {
+                let short = target.rsplit("::").next().unwrap_or(&target).to_string();
+                self.proved_contract_targets.insert(target);
+                self.proved_contract_targets.insert(short);
+            }
+            if attr_has_contract(attr) && !self.contracted_fns.iter().any(|f| f == fn_name) {
+                self.contracted_fns.push(fn_name.to_string());
+            }
+            if attr_has_trivial_false_requires(attr) {
+                self.violations.push(GateViolation {
+                    rule_id: "KRN-016".into(),
+                    severity: Severity::Error,
+                    function: fn_name.to_string(),
+                    message: "Vacuous `requires(false)` contract makes any postcondition trivially true.".into(),
+                });
+            }
+            if attr_is_cfg_not_kani(attr) {
+                self.cfg_not_kani_fns.insert(fn_name.to_string());
+            } else if !is_proof && attr_is_cfg_kani(attr) {
+                self.cfg_kani_fns.insert(fn_name.to_string());
+            }
+        }
+    }
 }
 
 impl<'ast, 'a> Visit<'ast> for FileAuditor<'a> {
     fn visit_item_fn(&mut self, node: &'ast ItemFn) {
         let fn_name = node.sig.ident.to_string();
+        self.record_fn_contract_and_cfg_attrs(&fn_name, &node.attrs);
         let is_proof = node.attrs.iter().any(attr_is_kani_proof);
         let is_should_panic = node.attrs.iter().any(attr_is_kani_should_panic);
 
@@ -393,6 +486,12 @@ impl<'ast, 'a> Visit<'ast> for FileAuditor<'a> {
 
         visit::visit_item_fn(self, node);
     }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        let fn_name = node.sig.ident.to_string();
+        self.record_fn_contract_and_cfg_attrs(&fn_name, &node.attrs);
+        visit::visit_impl_item_fn(self, node);
+    }
 }
 
 /// Runs Kernalith's Adversarial Zero-Cheat & Anti-Vacuous AST/CFG Gate on Rust/Kani/Verus source code.
@@ -405,8 +504,45 @@ pub fn audit_source(source: &str, policy: &GatePolicy) -> Result<GateReport> {
         policy,
         harnesses_checked: 0,
         violations: Vec::new(),
+        cfg_not_kani_fns: std::collections::BTreeSet::new(),
+        cfg_kani_fns: std::collections::BTreeSet::new(),
+        contracted_fns: Vec::new(),
+        proved_contract_targets: std::collections::BTreeSet::new(),
     };
     auditor.visit_file(&file);
+
+    // Rule KRN-014 (`verify-rust-std` maintainer rubric): detect `#[cfg(not(kani))]` + `#[cfg(kani)]` body swaps
+    for swapped_fn in auditor
+        .cfg_not_kani_fns
+        .intersection(&auditor.cfg_kani_fns)
+    {
+        auditor.violations.push(GateViolation {
+            rule_id: "KRN-014".into(),
+            severity: Severity::Error,
+            function: swapped_fn.clone(),
+            message: "Forbidden `#[cfg(not(kani))]` / `#[cfg(kani)]` production body swap detected: proofs must verify the real unchanged production body.".into(),
+        });
+    }
+
+    // Rule KRN-015 (`verify-rust-std` maintainer rubric): detect decorative/orphaned contracts
+    if auditor.harnesses_checked > 0 {
+        for contracted in &auditor.contracted_fns {
+            if !auditor.proved_contract_targets.contains(contracted) {
+                auditor.violations.push(GateViolation {
+                    rule_id: "KRN-015".into(),
+                    severity: if policy.strict_verify_std_contracts {
+                        Severity::Error
+                    } else {
+                        Severity::Warning
+                    },
+                    function: contracted.clone(),
+                    message: format!(
+                        "Decorative/orphaned contract on `{contracted}`: no matching `#[kani::proof_for_contract({contracted})]` harness found in file."
+                    ),
+                });
+            }
+        }
+    }
 
     // Run true `verus_syn` AST audit on `verus!{}` blocks (zero false positives on variable names!).
     // If `verus_syn` fails on a custom-macro Verus file, fail-closed with a strict attribute-aware
@@ -1041,5 +1177,41 @@ verus! {
         assert!(!rep.passed);
         let k108 = rep.violations.iter().filter(|v| v.rule_id == "KRN-108").count();
         assert!(k108 >= 3, "expected >=3 KRN-108 syntax errors, got {k108}: {:?}", rep.violations);
+    }
+
+    #[test]
+    fn catches_verify_rust_std_maintainer_checks_cfg_swap_decorative_contract_and_trivial_requires() {
+        let src = r#"
+#[cfg(not(kani))]
+pub fn real_target(x: u32) -> u32 {
+    x + 1
+}
+
+#[cfg(kani)]
+pub fn real_target(_x: u32) -> u32 {
+    0
+}
+
+#[cfg_attr(kani, kani::requires(false))]
+pub fn vacuous_contract(x: u32) -> u32 {
+    x
+}
+
+#[kani::proof]
+fn check_other() {
+    let x: u32 = kani::any();
+    assert!(x == x);
+}
+"#;
+        let policy = GatePolicy {
+            strict_verify_std_contracts: true,
+            ..GatePolicy::default()
+        };
+        let rep = audit_source(src, &policy).unwrap();
+        assert!(!rep.passed);
+        let ids: Vec<&str> = rep.violations.iter().map(|v| v.rule_id.as_str()).collect();
+        assert!(ids.contains(&"KRN-014"), "expected KRN-014 cfg body swap: {ids:?}");
+        assert!(ids.contains(&"KRN-015"), "expected KRN-015 orphaned contract: {ids:?}");
+        assert!(ids.contains(&"KRN-016"), "expected KRN-016 requires(false): {ids:?}");
     }
 }

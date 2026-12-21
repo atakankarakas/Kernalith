@@ -1,27 +1,29 @@
-# Kernalith V3.0
+# Kernalith V3.1
 
 **Multi-Backend Formal Verification Engine, Adversarial Proof Gate, Supply-Chain Auditor & Cryptographic Attestation Toolkit for Critical Rust Systems.**
 
-Kernalith turns critical Rust systems code (`unsafe` blocks, allocators, sorting networks, UTF-8 `String` internals, numeric primitives, OS kernels, storage engines) into **machine-checked, mutation-killed, Ed25519 and in-toto DSSE certified proofs** across **AWS Kani (`verify-std`)**, **Verus + Z3**, **VeriFast + `refinement-checker`**, **Flux**, **Creusot**, and **RAPx**, while blocking vacuous proofs at CI time and slashing LLM proof-synthesis cost via a 0-token deterministic **Tier-0 Parallel Auto-Prover**.
+Kernalith turns critical Rust systems code (`unsafe` blocks, allocators, sorting networks, UTF-8 `String` internals, numeric primitives, OS kernels, storage engines) into **machine-checked, mutation-killed, Ed25519 and in-toto DSSE certified proofs** across all 6 core `verify-rust-std` CI verifiers (**AWS Kani (`verify-std`)**, **VeriFast + `refinement-checker`**, **ESBMC**, **KMIR**, **Flux**, **RAPx**) plus **Verus + Z3**, **Creusot**, **Aeneas/Charon**, and **Hax**, while blocking vacuous proofs at CI time and slashing LLM proof-synthesis cost via a 0-token deterministic **Tier-0 Parallel Auto-Prover**.
 
 ---
 
-## What's New in V3.0 (Ecosystem Integrations)
+## What's New in V3.0 / V3.1 (Ecosystem & `verify-rust-std` Integrations)
 
-1. **VeriFast Separation-Logic & Anti-Tampering Gate (`KRN-201`..`KRN-210`) + VeruSAGE Invalid Syntax Pre-Checker (`KRN-108`):**
-   - Audits `//@` and `/*@ ... @*/` VeriFast annotations to block `assume(...)`, `admit`, vacuous `req false;`, unproven bodyless axiom `lem`/`lemma` declarations, escape hatches (`#[verifast::trusted]`, `assume_correct`, `__VeriFast_wrapper`, `allow_assume`, `ignore_ref_creation`, `trusted_safe_trait_contract`), normal-form evasion (trailing `//@` after code, nested `/*`/`*/`, unbalanced blocks, deceptive Unicode/bidi whitespace), `#[path]`/`include!*`, unchecked crate-local `type_pred_def`/`type_proj_def`, and missing `on_unwind_ens` on `unsafe fn`.
+1. **VeriFast Anti-Tampering (`KRN-201`..`KRN-210`), Maintainer Rubric (`KRN-014`..`KRN-016`) & VeruSAGE Syntax Pre-Checker (`KRN-108`):**
+   - Audits `//@` and `/*@ ... @*/` VeriFast annotations to block `assume(...)`, `admit`, vacuous `req false;`, unproven bodyless axiom `lem`/`lemma` declarations, escape hatches (`#[verifast::trusted]`, `assume_correct`, `__VeriFast_wrapper`, `allow_assume`, `ignore_ref_creation`, `trusted_safe_trait_contract`), CLI escape-hatch flag injection, normal-form evasion (trailing `//@` after code, nested `/*`/`*/`, unbalanced blocks, deceptive Unicode/bidi whitespace), `#[path]`/`include!*`, unchecked crate-local `type_pred_def`/`type_proj_def`, and missing `on_unwind_ens` on `unsafe fn`.
    - Audits whole VeriFast `verified/` proof directories (`kernalith gate <DIR> --pin-manifest <JSON>` / `--write-pin-manifest <JSON>`), rejecting symlinks, dotfiles, and unexpected files while cryptographically pinning `.rsspec` files, keyword counts, and sorted-line SHA-256 hashes (`KRN-210`).
+   - Enforces `verify-rust-std` maintainer static checks (`--strict-std`): blocks `#[cfg(not(kani))]`/`#[cfg(kani)]` production body swaps (`KRN-014`), detects decorative/orphaned contracts missing `#[kani::proof_for_contract(...)]` (`KRN-015`), and rejects vacuous `requires(false)` / `loop_invariant(true)` contracts (`KRN-016`).
    - Catches LLM Lean/Dafny syntax hallucinations inside `verus!{}` (`fix x;`, `intro x;`, `choose x: T ensuring`, `reveal opaque spec fn`) in 0ms before invoking Verus.
 2. **Aider-Inspired PageRank Workspace RepoMap (`kernalith repo-map` / `kernalith_repo_map`):**
-   - Builds a cross-file Rust/Verus symbol reference graph, runs 20 iterations of deterministic PageRank (`d = 0.85`), and outputs a compact token-budgeted map of high-centrality files and types.
-3. **AutoVerus + VeruSAGE 18-Class Repair Engine, VeriFast Repair Advisor & Houdini Ghost Pruner:**
-   - Expanded `diagnose_verus_repair_hints` (distinguishing `InvFailFront`/`InvFailEnd`, `DecFail`, `ArithmeticFlow`, `PreCondFailVecLen`, `RustAssert`, `ExecinGhost`, `UnxProofBlock`, `bit_vector`, opaque/fuel), added `diagnose_verifast_repair_hints`, clean-room `houdini_prune_ghost_lines`, VeriFast `.rsspec` BM25 indexing, and Tier-0 `integer_ring`, `reveal_with_fuel`, and `vstd::bits`/`vstd::math` tactics.
-4. **Hardened Multi-Backend Verifiers & Rust Security Audit (`kernalith security-audit`):**
-   - Added timeout + Unix process-group teardown to `run_verifast`, plus `run_refinement_checker`, `run_creusot`, `run_rapx`, and `run_rust_security_audit` (strict clippy, `cargo-audit`, `cargo-deny`, `cargo-semver-checks`, unsafe inventory, explicitly reporting missing tools as `unavailable`).
+   - Builds a cross-file Rust/Verus symbol reference graph (including inline `mod` and `const` items), runs 20 iterations of deterministic PageRank (`d = 0.85`), and outputs a compact token-budgeted map of high-centrality files and types.
+3. **Unified 1,744-Lemma BM25 Index (`vstd` + Official VeriFast RustBelt `.rsspec`) & 6-Backend Repair Advisor:**
+   - Bundles and auto-indexes **1,074 official Verus `vstd` lemmas** (`data/verus-vstd`) plus **670 official VeriFast RustBelt `.rsspec` prelude lemmas/predicates** (`data/verifast-rsspec`, MIT-licensed from `verifast/verifast` `0a83dba42d`, excluding `assume`) for unified zero-leakage BM25 retrieval.
+   - Deterministic repair diagnostics across 6 backends (`verus`, `verifast`, `kani`, `esbmc`, `kmir`, `flux`) covering AutoVerus/VeruSAGE 18-class Verus errors, Kani `-Z uninit-checks`/`-Z valid-value-checks`/`-Z loop-contracts`, clean-room `houdini_prune_ghost_lines`, and Tier-0 `integer_ring`/`reveal_with_fuel`/`vstd::bits` tactics.
+4. **Full `verify-rust-std` Multi-Backend Runners, Ecosystem Catalog & Supply-Chain Audit:**
+   - Adds `verify-esbmc` (CBMC GOTO binaries matching `scripts/run-esbmc.sh`), `verify-kmir` (native or Docker `runtimeverificationinc/kmir`), `verify-aeneas` (`charon` + `aeneas`), `verify-hax` (`cargo hax`), `verify-std --uninit-checks --valid-value-checks` (aligned with `scripts/run-kani.sh` `--no-assert-contracts --object-bits 12`), `verify-rapx` with `result: UNSOUND` rejection, `kernalith ecosystem` (35 curated GitHub Rust verification repos with live probes), and `security-audit` with `cargo-careful`/`cargo-geiger`/`cargo-vet` probes.
 5. **Standard in-toto v1 Statement + DSSE Envelope (`kernalith certify --dsse`):**
    - Emits RFC-compliant `application/vnd.in-toto+json` DSSE envelopes signed with Ed25519 PAE alongside backward-compatible `kernalith.proof-certificate.v2` certificates, auto-detected by `kernalith verify-cert`.
-6. **14-Tool Native Rust MCP Server (`kernalith mcp`):**
-   - Upgraded from 8 to 14 JSON-RPC 2.0 tools (`kernalith_slice`, `kernalith_repo_map`, `kernalith_gate`, `kernalith_verify_kani`, `kernalith_verify_verus`, `kernalith_verify_std`, `kernalith_verify_verifast`, `kernalith_refinement_check`, `kernalith_verify_flux`, `kernalith_search_vstd`, `kernalith_diagnose_repair`, `kernalith_mutate`, `kernalith_security_audit`, `kernalith_verify_cert`).
+6. **17-Tool Native Rust MCP Server (`kernalith mcp`):**
+   - Exposes 17 JSON-RPC 2.0 tools (`kernalith_slice`, `kernalith_repo_map`, `kernalith_gate`, `kernalith_verify_kani`, `kernalith_verify_verus`, `kernalith_verify_std`, `kernalith_verify_verifast`, `kernalith_refinement_check`, `kernalith_verify_flux`, `kernalith_verify_esbmc`, `kernalith_verify_kmir`, `kernalith_search_vstd`, `kernalith_diagnose_repair`, `kernalith_mutate`, `kernalith_security_audit`, `kernalith_verify_cert`, `kernalith_ecosystem`).
 
 ---
 
@@ -73,32 +75,37 @@ cargo install --path crates/kernalith-cli --force
 
 ---
 
-## CLI Reference (All 23 Subcommands)
+## CLI Reference (All 28 Subcommands)
 
 ```bash
-kernalith doctor                                                   # Check rustc, kani, verus, z3, verifast, refinement-checker, flux, creusot, rapx, cargo-audit/deny/mutants
+kernalith doctor                                                   # Check rustc, kani, verus, z3, cvc5, verifast, esbmc, kmir, flux, creusot, rapx, charon, aeneas, hax, audit/deny/careful/geiger/vet/mutants
+kernalith ecosystem [--category <CAT>]                             # List 35 verified GitHub Rust verification repos + live local tool availability
 kernalith repo-map [DIR] [--max-files 20] [--max-chars 12000]      # Aider-inspired PageRank architectural symbol map
 kernalith slice <FILE> --fn <FN> [--workspace-manifest <TOML>]     # Minimal transitive Rust/Verus AST dependency slice
-kernalith gate <FILE|VERIFAST_DIR> [--pin-manifest <JSON>]         # Adversarial Kani (KRN-001..013) + Verus (KRN-101..108) + VeriFast (KRN-201..210) Gate
-kernalith diagnose --backend verus|verifast|kani --diagnostic <E>  # AutoVerus/VeruSAGE + VeriFast + Kani structured repair advisor
-kernalith security-audit --manifest-path Cargo.toml                # Rust supply-chain & static analysis audit (clippy, cargo-audit, cargo-deny, unsafe count)
+kernalith gate <FILE|VERIFAST_DIR> [--strict-std] [--pin-manifest] # Adversarial Kani (KRN-001..016) + Verus (KRN-101..108) + VeriFast (KRN-201..210) Gate
+kernalith diagnose --backend verus|verifast|kani|esbmc|kmir|flux --diagnostic <E>
+kernalith security-audit --manifest-path Cargo.toml                # Rust supply-chain & static analysis audit (clippy, audit, deny, careful, geiger, vet, unsafe count)
 kernalith mutate <FILE> --fn <FN> [--manifest-path <TOML> --harness <H> | --verus]
 kernalith verify --manifest-path <TOML> --harness <H>              # Cached Kani verification + Miri pre-filter
-kernalith verify-std --std-path <DIR> --harness <H>                # Direct AWS `verify-rust-std` unstable Kani runner
+kernalith verify-std --std-path <DIR> --harness <H> [--uninit-checks] [--valid-value-checks]
 kernalith verify-verus <FILE> [--fn <FN>] [--rlimit 20]            # Live Verus `--output-json --profile` + Zero-Cheat Gate
-kernalith verify-verifast <FILE>                                   # Hardened VeriFast separation-logic verifier runner
+kernalith verify-verifast <FILE>                                   # Zero-Cheat Gate + hardened VeriFast separation-logic verifier runner
 kernalith refinement-check --original <A.rs> --verified <B.rs>     # VeriFast MIR refinement equivalence check
+kernalith verify-esbmc --binary <GOTO.out> --function <SYM>        # ESBMC v8.8+ GOTO verifier (matches verify-rust-std/scripts/run-esbmc.sh)
+kernalith verify-kmir --script <RUN.sh> [--negative]               # KMIR symbolic MIR verifier (native or Docker runtimeverificationinc/kmir)
 kernalith verify-flux --manifest-path <TOML>                       # Flux refinement-type verifier runner
 kernalith verify-creusot --manifest-path <TOML>                    # Creusot deductive Why3 verifier runner
-kernalith verify-rapx --manifest-path <TOML>                       # Artisan-Lab RAPx MIR UAF/leak static analyzer
-kernalith index-vstd [--vstd-dir <DIR>] [--query <Q>]              # Build/search official 1,074-lemma `vstd` + VeriFast `.rsspec` BM25 index
+kernalith verify-rapx --manifest-path <TOML>                       # Artisan-Lab RAPx MIR UAF/leak/unsoundness analyzer
+kernalith verify-aeneas --manifest-path <TOML> [--backend lean]    # Charon + Aeneas LLBC extraction to Lean 4/Coq/F*/HOL4
+kernalith verify-hax --manifest-path <TOML> [--backend lean]       # Hax extraction to Lean/F*/Coq/ProVerif
+kernalith index-vstd [--vstd-dir <DIR>] [--query <Q>]              # Build/search unified 1,744-lemma `vstd` + VeriFast `.rsspec` BM25 index
 kernalith prove --file <FILE> --fn <FN> --manifest-path <TOML> --harness <H>
 kernalith bench --file <FILE> --manifest-path <TOML> --fns <A,B,C>
 kernalith prove-verus <FILE> [--max-iters 5] [--rlimit 20] [--no-memory]
 kernalith bench-verus --files <F1,F2> [--max-iters N] [--no-memory] [--report-out MD]
 kernalith certify --file <FILE> [--dsse] --out <CERT.json>         # Ed25519 v2 Proof Certificate or in-toto v1 DSSE Envelope
 kernalith verify-cert --cert <CERT.json> [--file <SRC.rs>]         # Verify Ed25519 v2 OR in-toto v1 DSSE signature & source SHA-256
-kernalith mcp                                                      # Start 14-tool JSON-RPC 2.0 MCP stdio server
+kernalith mcp                                                      # Start 17-tool JSON-RPC 2.0 MCP stdio server
 ```
 
 ---
@@ -113,7 +120,7 @@ Real standard library proofs and verifier fixes submitted upstream as of **2026-
 | `model-checking/verify-rust-std#837` | Challenge 16 (`core::iter::adapters`) | 378 verified functions (unbounded & generic, VeriFast + `refinement-checker`) | 36/36 rejected | 17/17 passing |
 | `model-checking/verify-rust-std#840` | Challenge 17 (`core::slice` + `rotate.rs`) | 37/37 targets + `rotate.rs` (316 verified functions, real bodies) | 44/44 rejected (39 VF + 5 RC) | 17/17 passing |
 | `model-checking/verify-rust-std#836` | Challenge 18 (`core::slice::iter`) | 94/94 targets + `as_slice` (465 verified functions, 0 `leak` bypasses) | 29/29 rejected | 17/17 passing |
-| `model-checking/verify-rust-std#833` | Anti-vacuity `kani::cover!` probes | Reachability probes for `NonNull` and `memchr` harnesses | N/A | Open |
+| `model-checking/verify-rust-std#833` | Anti-vacuity `kani::cover!` probes | Reachability probes for `NonNull` and `memchr` harnesses | N/A | Approved (`feliperodri`), awaiting 2nd approval |
 | `verifast/verifast#1083`..`#1118` | Upstream VeriFast for Rust (28 PRs + 4 issues) | Soundness fixes (`#1084`, `#1091`), MIR/const-generic/trait fixes, and design issues (`#1092`, `#1115`, `#1116`, `#1117`) | VeriFast Rust/C/Java test suites | Open |
 
 ---
@@ -179,11 +186,12 @@ Report: [`benchmarks/results/verusage-100-v2-tier0-clean.md`](benchmarks/results
 
 | Path | Role |
 |---|---|
-| `crates/kernalith-ast` | `syn` + `verus_syn` AST engines, 2026 nightly normalizer, Rust/Verus/workspace slicers, PageRank RepoMap, Adversarial Gate (`KRN-001`..`KRN-210`) & VeriFast directory pinning |
+| `crates/kernalith-ast` | `syn` + `verus_syn` AST engines, 2026 nightly normalizer, Rust/Verus/workspace slicers, PageRank RepoMap, Adversarial Gate (`KRN-001`..`KRN-016`, `KRN-101`..`KRN-108`, `KRN-201`..`KRN-210`) & VeriFast directory pinning |
 | `crates/kernalith-mutate` | Unified AST mutator (arithmetic, bitwise, `checked_*`, `unsafe` raw-ptr OOB, Verus `exec fn`) for parallel Anti-Vacuous Mutation Kill |
-| `crates/kernalith-verifier` | SHA-256 cache + `Kani`, `verify-std`, `Verus --output-json --profile`, `VeriFast`, `refinement-checker`, `Flux`, `Creusot`, `RAPx`, `Miri`, and `security-audit` runners with Unix process-group timeouts |
-| `crates/kernalith-search` | Tier-0 parallel auto-prover, official 1,074-lemma `vstd` + `.rsspec` BM25 index, persistent Best-First tree, Compositional Crossover, Kani+Verus+VeriFast repair hints, anti-leakage memory |
-| `crates/kernalith-cli` | 23-command CLI, Ed25519 + in-toto v1 DSSE `certify`/`verify-cert`, 14-tool JSON-RPC 2.0 MCP server, red-team & cryptographic integration tests |
+| `crates/kernalith-verifier` | SHA-256 cache + `Kani`, `verify-std`, `Verus`, `VeriFast`, `refinement-checker`, `ESBMC`, `KMIR`, `Flux`, `Creusot`, `RAPx`, `Aeneas/Charon`, `Hax`, `Miri`, `security-audit`, and 35-repo GitHub ecosystem catalog |
+| `crates/kernalith-search` | Tier-0 parallel auto-prover, unified 1,744-lemma `vstd` + VeriFast `.rsspec` BM25 index, persistent Best-First tree, Compositional Crossover, 6-backend repair advisor, anti-leakage memory |
+| `crates/kernalith-cli` | 28-command CLI, Ed25519 + in-toto v1 DSSE `certify`/`verify-cert`, 17-tool JSON-RPC 2.0 MCP server, red-team & cryptographic integration tests |
+| `data/` | Official zero-leakage Verus `vstd` (`data/verus-vstd/`) and VeriFast RustBelt `.rsspec` prelude (`data/verifast-rsspec/`) |
 | `bounties/` | Machine-verified, mutation-killed, Ed25519-certified `verify-rust-std` bounty packs (`#30`, `#8`, `#10`) |
 | `examples/` | `ring_buffer` (valid vs. AI-slop), `std_contracts`, `verus_allocator` |
 | `benchmarks/results/` | Zero-leakage V2.0 VeruSAGE-Bench & Kani scoreboards |

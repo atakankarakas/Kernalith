@@ -85,6 +85,16 @@ impl VstdIndex {
         self.lemmas.is_empty()
     }
 
+    /// Returns `(verus_vstd_count, verifast_rsspec_count)`.
+    pub fn count_by_backend(&self) -> (usize, usize) {
+        let verifast = self
+            .lemmas
+            .iter()
+            .filter(|l| l.module_path.starts_with("verifast::"))
+            .count();
+        (self.lemmas.len().saturating_sub(verifast), verifast)
+    }
+
     /// Walks official Verus `source/vstd` files, parses every `verus!{}` block via `verus_syn`,
     /// and indexes all `pub proof fn` / `pub broadcast proof fn` lemmas with BM25 statistics.
     pub fn build_from_dir(vstd_src_dir: &Path) -> Result<Self> {
@@ -211,13 +221,31 @@ impl VstdIndex {
         Ok(idx)
     }
 
-    /// Loads cached `.kernalith/vstd_index.json` or auto-builds from `KERNALITH_VSTD_PATH`
-    /// or `data/verus-vstd/source/vstd`.
+    /// Loads cached `.kernalith/vstd_index.json` or auto-builds from `KERNALITH_VSTD_PATH` /
+    /// `data/verus-vstd/source/vstd` AND merges bundled official VeriFast `.rsspec` prelude files
+    /// from `KERNALITH_RSSPEC_PATH` / `data/verifast-rsspec`.
     pub fn load_or_build(project_root: &Path) -> Self {
         let cache_path = project_root.join(".kernalith").join("vstd_index.json");
+        let rsspec_dir = [
+            std::env::var("KERNALITH_RSSPEC_PATH").ok().map(PathBuf::from),
+            Some(project_root.join("data/verifast-rsspec")),
+            Some(PathBuf::from("data/verifast-rsspec")),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|p| p.is_dir());
+
         if cache_path.exists() {
-            if let Ok(idx) = Self::load(&cache_path) {
+            if let Ok(mut idx) = Self::load(&cache_path) {
                 if !idx.is_empty() {
+                    let (_, vf_count) = idx.count_by_backend();
+                    if vf_count == 0 {
+                        if let Some(ref rd) = rsspec_dir {
+                            if idx.add_verifast_rsspec_dir(rd) > 0 {
+                                let _ = idx.save(&cache_path);
+                            }
+                        }
+                    }
                     return idx;
                 }
             }
@@ -227,17 +255,24 @@ impl VstdIndex {
             Some(project_root.join("data/verus-vstd/source/vstd")),
             Some(PathBuf::from("data/verus-vstd/source/vstd")),
         ];
+        let mut idx = Self::empty();
         for cand in candidates.into_iter().flatten() {
             if cand.exists() {
-                if let Ok(idx) = Self::build_from_dir(&cand) {
-                    if !idx.is_empty() {
-                        let _ = idx.save(&cache_path);
-                        return idx;
+                if let Ok(built) = Self::build_from_dir(&cand) {
+                    if !built.is_empty() {
+                        idx = built;
+                        break;
                     }
                 }
             }
         }
-        Self::empty()
+        if let Some(ref rd) = rsspec_dir {
+            idx.add_verifast_rsspec_dir(rd);
+        }
+        if !idx.is_empty() {
+            let _ = idx.save(&cache_path);
+        }
+        idx
     }
 
     fn rebuild_bm25(&mut self) {
@@ -373,15 +408,23 @@ fn strip_rsspec_line_prefix(raw: &str) -> &str {
     let s = s.strip_prefix("/*@").unwrap_or(s).trim_start();
     let s = s.strip_prefix("//@").unwrap_or(s).trim_start();
     let s = s.strip_suffix("@*/").unwrap_or(s).trim_end();
-    s.strip_prefix("pub ").unwrap_or(s).trim_start()
+    let s = s.strip_prefix("pub(crate) ").unwrap_or(s).trim_start();
+    let s = s.strip_prefix("pub ").unwrap_or(s).trim_start();
+    s.strip_prefix("unsafe ").unwrap_or(s).trim_start()
 }
 
 fn rsspec_decl_kind(line: &str) -> Option<(&'static str, bool)> {
-    if line.starts_with("lem_auto ") || line.starts_with("lem_auto<") {
+    if line.starts_with("lem_auto ")
+        || line.starts_with("lem_auto<")
+        || line.starts_with("lem_auto(")
+    {
         Some(("lem", true))
     } else if line.starts_with("lem ") || line.starts_with("lem<") {
         Some(("lem", false))
-    } else if line.starts_with("lemma_auto ") || line.starts_with("lemma_auto<") {
+    } else if line.starts_with("lemma_auto ")
+        || line.starts_with("lemma_auto<")
+        || line.starts_with("lemma_auto(")
+    {
         Some(("lemma", true))
     } else if line.starts_with("lemma ") || line.starts_with("lemma<") {
         Some(("lemma", false))
@@ -394,6 +437,49 @@ fn rsspec_decl_kind(line: &str) -> Option<(&'static str, bool)> {
     } else {
         None
     }
+}
+
+/// Extracts the declaration identifier after `lem` / `lem_auto(trigger)` / `pred` / `pred_ctor` / `fix`.
+fn extract_rsspec_decl_name(decl: &str) -> String {
+    let rest = if let Some(after) = decl
+        .strip_prefix("lem_auto")
+        .or_else(|| decl.strip_prefix("lemma_auto"))
+    {
+        let after = after.trim_start();
+        if after.starts_with('(') {
+            // Skip balanced trigger expression `lem_auto(foo(x, y)) real_name(...)`
+            let mut depth = 0i32;
+            let mut end_idx = 0usize;
+            for (idx, ch) in after.char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end_idx = idx + 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if end_idx > 0 {
+                after[end_idx..].trim_start()
+            } else {
+                after
+            }
+        } else {
+            after
+        }
+    } else {
+        decl.split_once(char::is_whitespace)
+            .map(|(_, r)| r.trim_start())
+            .unwrap_or("")
+    };
+    rest.split(|c: char| !c.is_alphanumeric() && c != '_' && c != ':')
+        .next()
+        .unwrap_or("")
+        .to_string()
 }
 
 /// Extracts Rust VeriFast (`lem`, `lem_auto`, `pred`, `pred_ctor`, `fix`) and C/Java VeriFast
@@ -421,10 +507,11 @@ pub fn parse_verifast_rsspec(source: &str, module_path: &str) -> Vec<VstdLemma> 
                 break;
             }
             // In Rust VeriFast `.rsspec`, `lem foo(...);` ends line 1 with `;` and puts
-            // `req ...;` / `ens ...;` on the following lines. Keep reading those contract clauses.
+            // `nonghost_callers_only` / `req ...;` / `ens ...;` on the following lines.
             let is_contract_continuation = next_clean.starts_with("req ")
                 || next_clean.starts_with("ens ")
                 || next_clean.starts_with("on_unwind_ens ")
+                || next_clean == "nonghost_callers_only"
                 || (!decl.contains(';') && !decl.contains('{'));
             if !is_contract_continuation {
                 break;
@@ -437,15 +524,9 @@ pub fn parse_verifast_rsspec(source: &str, module_path: &str) -> Vec<VstdLemma> 
             }
         }
 
-        let after_kw = decl
-            .split_whitespace()
-            .nth(1)
-            .unwrap_or("")
-            .split(['(', '<', ';', '{'])
-            .next()
-            .unwrap_or("")
-            .to_string();
-        if !after_kw.is_empty() {
+        let after_kw = extract_rsspec_decl_name(&decl);
+        // Never index `lem assume(b: bool)` from prelude_core so BM25 never suggests cheats.
+        if !after_kw.is_empty() && after_kw != "assume" {
             let req = decl.find("req ").map(|p| {
                 let rest = &decl[p + 4..];
                 rest.split(';').next().unwrap_or(rest).trim().to_string()
@@ -531,6 +612,38 @@ lem_auto ptr_limits<T>(p: *T);
             hits.iter().any(|h| h.lemma.module_path.contains("div_mod")),
             "expected div_mod lemma in top-5: {:?}",
             hits.iter().map(|h| h.lemma.full_path()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn indexes_real_verifast_rsspec_prelude_with_triggers_and_excludes_assume() {
+        let rsspec_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("data/verifast-rsspec");
+        if !rsspec_dir.exists() {
+            return;
+        }
+        let mut idx = VstdIndex::empty();
+        let count = idx.add_verifast_rsspec_dir(&rsspec_dir);
+        assert!(count >= 150, "expected >=150 VeriFast prelude items, got {count}");
+        assert!(
+            !idx.lemmas.iter().any(|l| l.name == "assume"),
+            "prelude `assume` must never be suggested by BM25 index"
+        );
+        assert!(
+            idx.lemmas
+                .iter()
+                .any(|l| l.name == "lifetime_inclusion_intersection" && l.is_broadcast),
+            "lem_auto(trigger) declaration should be parsed with exact lemma name"
+        );
+        assert!(
+            idx.lemmas
+                .iter()
+                .any(|l| l.name == "lifetime_token_trade" && l.ensures.is_some()),
+            "nonghost_callers_only clause must not stop req/ens extraction"
         );
     }
 }

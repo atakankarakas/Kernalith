@@ -213,7 +213,7 @@ fn mcp_stdio_initialize_tools_list_and_gate_call() {
 
     let list: Value = serde_json::from_str(lines[1]).unwrap();
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 14, "expected 14 V3.0 MCP tools");
+    assert_eq!(tools.len(), 17, "expected 17 V3.1 MCP tools");
 
     let gate_resp: Value = serde_json::from_str(lines[2]).unwrap();
     assert_eq!(gate_resp["result"]["isError"], false);
@@ -586,4 +586,54 @@ fn cli_verify_verifast_blocks_cheating_source_before_spawning_verifast() {
         stderr.contains("VeriFast Zero-Cheat AST Gate FAILED"),
         "expected Zero-Cheat Gate rejection, got stderr: {stderr}"
     );
+}
+
+#[test]
+fn cli_ecosystem_and_strict_std_gate_and_unified_lemma_search() {
+    // 1. Ecosystem command returns verified GitHub catalog including all 6 verify-rust-std CI backends
+    let eco = Command::new(kernalith_bin())
+        .args(["--json", "ecosystem", "--category", "verify-rust-std-ci"])
+        .output()
+        .expect("run kernalith ecosystem");
+    assert!(eco.status.success(), "ecosystem failed: {:?}", eco);
+    let eco_json: Value = serde_json::from_slice(&eco.stdout).expect("valid JSON");
+    assert!(eco_json["total"].as_u64().unwrap_or(0) >= 6);
+
+    // 2. Strict verify-rust-std gate catches cfg(kani) body swap and orphaned contract
+    let tmp = tempfile::tempdir().unwrap();
+    let swap_file = tmp.path().join("swap.rs");
+    std::fs::write(
+        &swap_file,
+        "#[cfg(not(kani))]\npub fn f(x: u32) -> u32 { x + 1 }\n#[cfg(kani)]\npub fn f(_x: u32) -> u32 { 0 }\n#[kani::proof]\nfn p() { assert!(f(1) == 0); }\n",
+    )
+    .unwrap();
+    let gate = Command::new(kernalith_bin())
+        .args(["--json", "gate", "--strict-std", swap_file.to_str().unwrap()])
+        .output()
+        .expect("run gate --strict-std");
+    assert!(!gate.status.success(), "cfg body swap must fail --strict-std gate");
+    let gate_json: Value = serde_json::from_slice(&gate.stdout).unwrap();
+    assert!(
+        gate_json["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["rule_id"] == "KRN-014"),
+        "expected KRN-014 violation: {gate_json}"
+    );
+
+    // 3. Diagnose supports esbmc, kmir, flux
+    for (backend, msg) in [
+        ("esbmc", "Violated property: dereference failure"),
+        ("kmir", "KMIR proof refuted"),
+        ("flux", "error[E0999]: refinement type error"),
+    ] {
+        let diag = Command::new(kernalith_bin())
+            .args(["--json", "diagnose", "--backend", backend, "--diagnostic", msg])
+            .output()
+            .expect("run diagnose");
+        assert!(diag.status.success(), "diagnose {backend} failed");
+        let parsed: Value = serde_json::from_slice(&diag.stdout).unwrap();
+        assert!(parsed["hint_count"].as_u64().unwrap_or(0) >= 1);
+    }
 }

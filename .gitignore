@@ -3,7 +3,7 @@
 .kernalith/
 *.log
 .env
-data/
+data/verus-vstd/
 examples/*/target
 bounties/*/target
 benchmarks/verusage-bench/

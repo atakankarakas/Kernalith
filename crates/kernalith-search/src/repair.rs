@@ -213,6 +213,103 @@ pub fn diagnose_kani_repair_hints(diagnostic: &str) -> Vec<&'static str> {
             "KANI ARBITRARY ERROR: Slices `&[T]` do not implement `kani::Arbitrary`. Allocate a fixed-size array `let buf: [u8; 8] = kani::any(); let len: usize = kani::any(); kani::assume(len <= buf.len());` and pass `&buf[..len]`.",
         );
     }
+    if lower.contains("uninitialized") || lower.contains("uninit-checks") || lower.contains("padding") {
+        hints.push(
+            "KANI UNINIT MEMORY CHECK (`-Z uninit-checks`): Reading padding bytes or uninitialized `MaybeUninit`/union slots fails under `-Z uninit-checks`. Initialize all active bytes before typed reads or guard with explicit byte-level initialization invariants.",
+        );
+    }
+    if lower.contains("valid-value") || lower.contains("invalid value") || lower.contains("validity invariant") {
+        hints.push(
+            "KANI VALID-VALUE CHECK (`-Z valid-value-checks`): A typed read produced a bit pattern violating Rust type validity (`bool`, `char`, `NonZero`, `NonNull`, enum discriminant). Ensure preconditions enforce valid bit patterns before `transmute`/`read`.",
+        );
+    }
+    if lower.contains("is assignable") || lower.contains("loop contract") || lower.contains("loop_invariant") {
+        hints.push(
+            "KANI LOOP CONTRACT / ASSIGNS FAILURE (`-Z loop-contracts`): Kani/CBMC DFCC requires every variable modified inside a loop to be tracked in the loop assigns set and preserved by `#[kani::loop_invariant(...)]` (and avoid trivial `loop_invariant(true)`).",
+        );
+    }
+    if lower.contains("object-bits") || lower.contains("object size") {
+        hints.push(
+            "CBMC OBJECT-BITS LIMIT: Pass `--cbmc-args --object-bits 12` (matching `verify-rust-std/scripts/run-kani.sh`) when harnesses allocate many symbolic objects.",
+        );
+    }
+
+    hints
+}
+
+/// Deterministic repair hints for **ESBMC** (`esbmc/esbmc` v8.8+ on CBMC GOTO binaries).
+pub fn diagnose_esbmc_repair_hints(diagnostic: &str) -> Vec<&'static str> {
+    let lower = diagnostic.to_lowercase();
+    let mut hints = Vec::new();
+
+    if lower.contains("reachability_check") || lower.contains("cover") {
+        hints.push(
+            "ESBMC COVER/REACHABILITY CLASS: Pass `--ignore-property-class reachability_check --ignore-property-class cover` (matching `verify-rust-std/scripts/run-esbmc.sh`); failed reachability/cover checks indicate reachable paths, not UB.",
+        );
+    }
+    if lower.contains("dereference failure") || lower.contains("invalid pointer") {
+        hints.push(
+            "ESBMC DEREFERENCE FAILURE: Pointer arithmetic escaped object bounds or dereferenced NULL/dangling memory. Tighten contract preconditions (`ptr.is_aligned()`, `len * size_of::<T>() <= isize::MAX`).",
+        );
+    }
+    if lower.contains("arithmetic overflow") || lower.contains("overflow") {
+        hints.push(
+            "ESBMC ARITHMETIC OVERFLOW: Constrain symbolic integer operands in contract `requires` or replace raw `+`/`-`/`*` with checked/wrapping operations.",
+        );
+    }
+    if lower.contains("unwinding assertion") || lower.contains("unwind") {
+        hints.push(
+            "ESBMC UNWIND BOUND: Increase `--unwind N` or enable `--k-induction` for unbounded loop verification.",
+        );
+    }
+
+    hints
+}
+
+/// Deterministic repair hints for **KMIR** (`runtimeverification/mir-semantics` symbolic Rust MIR execution).
+pub fn diagnose_kmir_repair_hints(diagnostic: &str) -> Vec<&'static str> {
+    let lower = diagnostic.to_lowercase();
+    let mut hints = Vec::new();
+
+    if lower.contains("unsupported") || lower.contains("intrinsic") {
+        hints.push(
+            "KMIR UNSUPPORTED MIR/INTRINSIC: Check whether the intrinsic or MIR terminator is modeled in the pinned `runtimeverificationinc/kmir` image version.",
+        );
+    }
+    if lower.contains("branch") || lower.contains("timeout") || lower.contains("depth") {
+        hints.push(
+            "KMIR SYMBOLIC PATH EXPLOSION: Split the proof into smaller function-level claims or constrain intermediate branch invariants to bound symbolic path splitting.",
+        );
+    }
+    if lower.contains("refuted") || lower.contains("failed") || lower.contains("postcondition") {
+        hints.push(
+            "KMIR PROOF REFUTED: Inspect the symbolic counterexample configuration from K/Booster and strengthen precondition bounds or fix edge-case overflow/NaN/bit-width handling.",
+        );
+    }
+
+    hints
+}
+
+/// Deterministic repair hints for **Flux** (`flux-rs/flux` liquid refinement types for Rust).
+pub fn diagnose_flux_repair_hints(diagnostic: &str) -> Vec<&'static str> {
+    let lower = diagnostic.to_lowercase();
+    let mut hints = Vec::new();
+
+    if lower.contains("e0999") || lower.contains("refinement type error") {
+        hints.push(
+            "FLUX REFINEMENT TYPE ERROR (E0999): Strengthen `#[flux_rs::sig(...)]` preconditions, add struct `#[flux_rs::refined_by(...)]` field indices, or expose helper lemma calls so liquid-fixpoint/Z3 can discharge the arithmetic/length constraint.",
+        );
+    }
+    if lower.contains("arithmetic") || lower.contains("overflow") || lower.contains("non-linear") {
+        hints.push(
+            "FLUX NONLINEAR/OVERFLOW CONSTRAINT: Liquid-fixpoint works best in linear integer arithmetic; isolate nonlinear multiplication/division behind explicit `#[flux_rs::trusted]` math axioms or checked bounds.",
+        );
+    }
+    if lower.contains("fold") || lower.contains("unfold") || lower.contains("strong reference") {
+        hints.push(
+            "FLUX STRONG/MUTABLE REFERENCE INVARIANT: Ensure mutable borrows restore refined type invariants before the borrow ends (`&mut T` strong updates).",
+        );
+    }
 
     hints
 }
@@ -324,10 +421,21 @@ mod tests {
         assert!(hvf.iter().any(|h| h.contains("BORROW/LIFETIME")));
 
         let hk = diagnose_kani_repair_hints(
-            "error[E0433]: cannot find `assert` in `kani`\nunwinding assertion loop 0",
+            "error[E0433]: cannot find `assert` in `kani`\nunwinding assertion loop 0\nCheck that var_12 is assignable\nfailed -Z uninit-checks on padding",
         );
         assert!(hk.iter().any(|h| h.contains("assert!(...)")));
         assert!(hk.iter().any(|h| h.contains("UNWIND BOUND")));
+        assert!(hk.iter().any(|h| h.contains("LOOP CONTRACT")));
+        assert!(hk.iter().any(|h| h.contains("UNINIT MEMORY")));
+
+        let hesbmc = diagnose_esbmc_repair_hints("Violated property: dereference failure");
+        assert!(hesbmc.iter().any(|h| h.contains("DEREFERENCE FAILURE")));
+
+        let hkmir = diagnose_kmir_repair_hints("KMIR proof refuted on postcondition");
+        assert!(hkmir.iter().any(|h| h.contains("PROOF REFUTED")));
+
+        let hflux = diagnose_flux_repair_hints("error[E0999]: refinement type error");
+        assert!(hflux.iter().any(|h| h.contains("E0999")));
     }
 
     #[test]

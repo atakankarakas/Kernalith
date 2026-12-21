@@ -10,7 +10,8 @@ pub use memory::{canonical_task_id, compute_spec_fingerprint, ProofMemory, Verif
 pub use provider::{LlmClient, LlmConfig, LlmResponse, ModelTier};
 pub use rag::{retrieve_patterns, retrieve_verus_patterns, ProofPattern};
 pub use repair::{
-    diagnose_kani_repair_hints, diagnose_verifast_repair_hints, diagnose_verus_repair_hints,
+    diagnose_esbmc_repair_hints, diagnose_flux_repair_hints, diagnose_kani_repair_hints,
+    diagnose_kmir_repair_hints, diagnose_verifast_repair_hints, diagnose_verus_repair_hints,
     houdini_prune_ghost_lines,
 };
 pub use tier0::{

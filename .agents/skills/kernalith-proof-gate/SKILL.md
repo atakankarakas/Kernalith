@@ -7,9 +7,9 @@ description: >-
   inside the Kernalith repository or Rust crates verified by Kernalith.
 ---
 
-# Kernalith V3.0 Proof Gate Workflow
+# Kernalith V3.1 Proof Gate Workflow
 
-Kernalith V3.0 exposes 14 MCP tools (via the `kernalith` MCP server) and matching CLI commands (`/Users/atakankarakas/.cargo/bin/kernalith`).
+Kernalith V3.1 exposes 17 MCP tools (via the `kernalith` MCP server) and 28 CLI commands (`/Users/atakankarakas/.cargo/bin/kernalith`).
 
 ## End-to-End Verification Sequence
 
@@ -19,16 +19,16 @@ Kernalith V3.0 exposes 14 MCP tools (via the `kernalith` MCP server) and matchin
 2. **Run the Zero-Cheat Gate before trusting any proof**:
    - Single file: `kernalith --json gate path/to/file.rs` (MCP: `kernalith_gate`).
    - VeriFast `verified/` proof directory: `kernalith --json gate path/to/verified --pin-manifest pin.json` (or `--write-pin-manifest pin.json`).
-   - Blocks Kani vacuity/bypasses (`KRN-001`..`KRN-013`), Verus cheats and invalid syntax (`KRN-101`..`KRN-108`), and VeriFast ghost cheats, escape hatches, normal-form evasion, source inclusion, unchecked `type_pred_def`, and tampered directory pins (`KRN-201`..`KRN-210`).
+   - Blocks Kani vacuity/bypasses and `verify-rust-std` maintainer rubric violations (`KRN-001`..`KRN-016` with `--strict-std`), Verus cheats and invalid syntax (`KRN-101`..`KRN-108`), and VeriFast ghost cheats, escape hatches, normal-form evasion, source inclusion, unchecked `type_pred_def`, and tampered directory pins (`KRN-201`..`KRN-210`).
 3. **Run the target verifier backend**:
    - Verus: `kernalith verify-verus file.rs --rlimit 20` (MCP: `kernalith_verify_verus`).
    - Kani crate: `kernalith verify --manifest-path Cargo.toml --harness my_harness` (MCP: `kernalith_verify_kani`).
-   - Rust stdlib Kani: `kernalith verify-std --std-path path/to/library --harness my_harness` (MCP: `kernalith_verify_std`).
+   - Rust stdlib Kani: `kernalith verify-std --std-path path/to/library --harness my_harness [--uninit-checks] [--valid-value-checks]` (MCP: `kernalith_verify_std`).
    - VeriFast: `kernalith verify-verifast file.rs` (MCP: `kernalith_verify_verifast`) plus `kernalith refinement-check --original orig.rs --verified ver.rs` (MCP: `kernalith_refinement_check`).
-   - Flux / Creusot / RAPx: `verify-flux`, `verify-creusot`, `verify-rapx`.
+   - ESBMC / KMIR / Flux / Creusot / RAPx / Aeneas / Hax: `verify-esbmc`, `verify-kmir`, `verify-flux`, `verify-creusot`, `verify-rapx`, `verify-aeneas`, `verify-hax` (and `kernalith ecosystem` / MCP `kernalith_ecosystem` to inspect all 35 tracked GitHub verification repos).
 4. **Diagnose failures deterministically before retrying**:
-   - `kernalith diagnose --backend verus|verifast|kani --diagnostic "<raw error>"` (MCP: `kernalith_diagnose_repair`).
-   - Search 1,074+ official `vstd` lemmas and optional VeriFast `.rsspec` directories via `kernalith index-vstd --query "..."` (MCP: `kernalith_search_vstd`).
+   - `kernalith diagnose --backend verus|verifast|kani|esbmc|kmir|flux --diagnostic "<raw error>"` (MCP: `kernalith_diagnose_repair`).
+   - Search unified 1,744 official lemmas (1,074 Verus `vstd` + 670 VeriFast RustBelt `.rsspec`) via `kernalith index-vstd --query "..."` (MCP: `kernalith_search_vstd`).
 5. **Audit proof non-vacuity and supply-chain health**:
    - AST mutation testing: `kernalith mutate file.rs --fn target_fn` (MCP: `kernalith_mutate`).
    - Supply-chain audit: `kernalith security-audit --manifest-path Cargo.toml` (MCP: `kernalith_security_audit`).
