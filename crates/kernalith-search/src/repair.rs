@@ -217,20 +217,68 @@ pub fn diagnose_kani_repair_hints(diagnostic: &str) -> Vec<&'static str> {
     hints
 }
 
+fn has_balanced_delims(s: &str) -> bool {
+    let mut parens = 0i32;
+    let mut braces = 0i32;
+    let mut brackets = 0i32;
+    for ch in s.chars() {
+        match ch {
+            '(' => parens += 1,
+            ')' => {
+                parens -= 1;
+                if parens < 0 {
+                    return false;
+                }
+            }
+            '{' => braces += 1,
+            '}' => {
+                braces -= 1;
+                if braces < 0 {
+                    return false;
+                }
+            }
+            '[' => brackets += 1,
+            ']' => {
+                brackets -= 1;
+                if brackets < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    parens == 0 && braces == 0 && brackets == 0
+}
+
 /// Clean-room AutoVerus Houdini pruner (`autoverus/houdini.py`):
-/// Removes ONLY failing ghost `assert(...)` or loop `invariant` lines identified by 1-based
-/// line numbers while refusing to delete executable statements, `requires`, or `ensures`.
+/// Removes ONLY complete single-line failing ghost `assert(...)` or standalone `invariant`
+/// lines identified by 1-based line numbers while refusing to delete executable statements,
+/// `requires`, `ensures`, or partial lines of multi-line proof blocks.
 /// Returns `(pruned_source, removed_count)`.
 pub fn houdini_prune_ghost_lines(source: &str, failing_1based_lines: &[usize]) -> (String, usize) {
+    let lines: Vec<&str> = source.lines().collect();
     let mut removed = 0usize;
     let mut kept = Vec::new();
-    for (idx, line) in source.lines().enumerate() {
+    for (idx, line) in lines.iter().enumerate() {
         let line_no = idx + 1;
         let trimmed = line.trim();
-        let is_safe_ghost_line = (trimmed.starts_with("assert(")
+        let is_complete_assert = (trimmed.starts_with("assert(")
             || trimmed.starts_with("assert ")
-            || trimmed.starts_with("invariant")
             || trimmed.starts_with("//@ assert "))
+            && trimmed.ends_with(';')
+            && has_balanced_delims(trimmed);
+        let is_standalone_invariant = trimmed.starts_with("invariant ")
+            && has_balanced_delims(trimmed)
+            && lines
+                .get(idx + 1..)
+                .and_then(|rest| rest.iter().map(|l| l.trim()).find(|l| !l.is_empty()))
+                .is_some_and(|next| {
+                    next.starts_with('{')
+                        || next.starts_with("decreases")
+                        || next.starts_with("invariant")
+                        || next.starts_with("ensures")
+                });
+        let is_safe_ghost_line = (is_complete_assert || is_standalone_invariant)
             && !trimmed.contains("requires")
             && !trimmed.contains("ensures")
             && !trimmed.contains("fn ");
@@ -238,7 +286,7 @@ pub fn houdini_prune_ghost_lines(source: &str, failing_1based_lines: &[usize]) -
             removed += 1;
             continue;
         }
-        kept.push(line);
+        kept.push(*line);
     }
     let mut out = kept.join("\n");
     if source.ends_with('\n') {
@@ -290,5 +338,16 @@ mod tests {
         assert!(pruned.contains("ensures x >= 0,"));
         assert!(!pruned.contains("assert(x == 999);"));
         assert!(pruned.contains("assert(x >= 0);"));
+    }
+
+    #[test]
+    fn houdini_does_not_corrupt_multiline_assert_or_invariant_header() {
+        let src = "fn f(n: usize) {\n    let mut i = 0;\n    while i < n\n        invariant\n            0 <= i <= n,\n        decreases n - i,\n    {\n        assert(i <= n) by {\n            i = i;\n        };\n        i += 1;\n    }\n}\n";
+        let (pruned, count) = houdini_prune_ghost_lines(src, &[4, 8]);
+        assert_eq!(
+            count, 0,
+            "must NOT partially delete bare `invariant` header or multi-line `assert(...) by {{`"
+        );
+        assert_eq!(pruned, src);
     }
 }

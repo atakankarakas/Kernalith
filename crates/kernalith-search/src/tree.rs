@@ -200,7 +200,7 @@ impl ProofSearchTree {
 
         // Allow re-expansion up to 3 times with decreasing priority so sibling branches get explored
         if node.expansions < 3 {
-            let penalized = node.score - (node.expansions as i32 * 45);
+            let penalized = node.score.saturating_sub((node.expansions as i32).saturating_mul(45));
             self.frontier.push(FrontierEntry {
                 priority: penalized,
                 depth: node.depth,
@@ -280,16 +280,33 @@ impl ProofSearchTree {
 /// extracts their top-level proof statements via `verus_syn`, deduplicates and merges their
 /// non-contradictory `broadcast use`, `let`, lemma call, and `assert(...) by { ... }` steps
 /// into a single composite proof body while keeping all original specs 100% locked!
+fn is_external_verus_fn(attrs: &[String]) -> bool {
+    attrs.iter().any(|a| {
+        let compact = a.replace(' ', "");
+        compact.contains("external_body")
+            || compact.contains("verifier::external")
+            || compact.contains("verifier(external")
+    })
+}
+
 pub fn crossover_verus_candidates(
     original_code: &str,
     cand_a: &str,
     cand_b: &str,
 ) -> Option<String> {
     let targets = list_target_proof_fns(original_code).ok()?;
-    let target = targets
+    let non_external: Vec<_> = targets
+        .into_iter()
+        .filter(|f| !is_external_verus_fn(&f.attrs))
+        .collect();
+    let target = non_external
         .iter()
-        .find(|f| f.mode == VerusMode::Proof)
-        .or_else(|| targets.first())?;
+        .find(|f| {
+            f.mode == VerusMode::Proof
+                && (f.body_tokens.trim() == "{ }" || f.body_tokens.trim() == "{}")
+        })
+        .or_else(|| non_external.iter().rev().find(|f| f.mode == VerusMode::Proof))
+        .or_else(|| non_external.first())?;
 
     let stmts_a = extract_proof_statements(cand_a, &target.name).ok()?;
     let stmts_b = extract_proof_statements(cand_b, &target.name).ok()?;
@@ -533,5 +550,54 @@ verus! {
         assert!(merged.contains("x >= 1"));
         assert!(merged.contains("y >= 1"));
         assert!(merged.contains("ensures x + y > 1"));
+    }
+
+    #[test]
+    fn crossover_skips_external_body_helpers_and_targets_empty_proof() {
+        let orig = r#"
+use vstd::prelude::*;
+verus! {
+    #[verifier::external_body]
+    proof fn helper_ext() ensures true {}
+
+    proof fn target_goal(x: int, y: int)
+        requires x > 0, y > 0,
+        ensures x + y > 1,
+    {}
+}
+"#;
+        let a = r#"
+use vstd::prelude::*;
+verus! {
+    #[verifier::external_body]
+    proof fn helper_ext() ensures true {}
+
+    proof fn target_goal(x: int, y: int)
+        requires x > 0, y > 0,
+        ensures x + y > 1,
+    {
+        assert(x >= 1);
+    }
+}
+"#;
+        let b = r#"
+use vstd::prelude::*;
+verus! {
+    #[verifier::external_body]
+    proof fn helper_ext() ensures true {}
+
+    proof fn target_goal(x: int, y: int)
+        requires x > 0, y > 0,
+        ensures x + y > 1,
+    {
+        assert(y >= 1);
+    }
+}
+"#;
+        let merged = crossover_verus_candidates(orig, a, b)
+            .expect("crossover should target empty proof fn and skip external_body helper");
+        assert!(merged.contains("x >= 1"));
+        assert!(merged.contains("y >= 1"));
+        assert!(merged.contains("proof fn helper_ext() ensures true {}"));
     }
 }

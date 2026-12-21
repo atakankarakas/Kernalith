@@ -311,19 +311,21 @@ pub fn generate_tier0_verus_candidates(
 
     // Tactic 8: Biconditional `<==>` directional split + extensionality
     if ensures_raw.contains("<==>") {
-        let mut body = format!(
-            "{existing_prefix}broadcast use vstd::seq_lib::group_seq_properties, vstd::set_lib::group_set_properties, vstd::map_lib::group_map_properties;\n"
-        );
+        let mut iff_lines = Vec::new();
         for clause in &ensures_clauses {
-            if let Some((lhs, rhs)) = clause.split_once("<==>") {
-                let lhs = lhs.trim();
-                let rhs = rhs.trim();
-                body.push_str(&format!(
-                    "if {lhs} {{ assert({rhs}); }}\nif {rhs} {{ assert({lhs}); }}\n"
+            if let Some((lhs, rhs)) = split_top_level_iff(clause) {
+                iff_lines.push(format!(
+                    "if {lhs} {{ assert({rhs}); }}\nif {rhs} {{ assert({lhs}); }}"
                 ));
             }
         }
-        tactics.push(("tier0-iff-split", body));
+        if !iff_lines.is_empty() {
+            let body = format!(
+                "{existing_prefix}broadcast use vstd::seq_lib::group_seq_properties, vstd::set_lib::group_set_properties, vstd::map_lib::group_map_properties;\n{}\n",
+                iff_lines.join("\n")
+            );
+            tactics.push(("tier0-iff-split", body));
+        }
     }
 
     // Tactic 9: Universal quantifier witness introduction (`assert forall|...| P implies Q by { ... }`)
@@ -351,7 +353,7 @@ pub fn generate_tier0_verus_candidates(
     }
 
     let mut out = Vec::new();
-    for (name, body) in tactics.into_iter().take(10) {
+    for (name, body) in tactics.into_iter().take(16) {
         if let Ok(patched) = patch_verus_fn_body(original_code, &tfn.name, &body) {
             // Double-check our own Delta Zero-Cheat + Spec Preservation Gate before invoking Verus!
             let gate_ok = audit_verus_candidate_delta(original_code, &patched, &GatePolicy::default())
@@ -394,12 +396,16 @@ pub fn run_tier0_verus_parallel(
 
     // Use a fast rlimit cap for Tier-0 screening so deterministic checks finish in ~1-2s
     let fast_rlimit = rlimit.min(15);
+    let safe_task_name = Path::new(task_name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("task.rs");
 
     let results: Vec<(Tier0Candidate, Option<VerusReport>)> = candidates
         .into_par_iter()
         .enumerate()
         .map(|(i, cand)| {
-            let p = tmp_dir.join(format!("tier0_{i}_{task_name}"));
+            let p = tmp_dir.join(format!("tier0_{i}_{safe_task_name}"));
             if fs::write(&p, &cand.candidate_code).is_err() {
                 return (cand, None);
             }
@@ -432,6 +438,61 @@ pub fn run_tier0_verus_parallel(
     }
 }
 
+/// Returns true if a `|` at the current position can open a Verus quantifier/closure binder
+/// (rather than being a bitwise OR operator like `x | y`).
+fn can_open_binder_pipe(prefix: &str) -> bool {
+    let trimmed = prefix.trim_end();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let last_char = trimmed.chars().next_back().unwrap_or(' ');
+    if matches!(
+        last_char,
+        '(' | '[' | '{' | ',' | '=' | '>' | '<' | '!' | '&' | '|' | ';' | ':'
+    ) {
+        return true;
+    }
+    if last_char.is_ascii_alphanumeric() || last_char == '_' {
+        let word_start = trimmed
+            .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .map(|idx| idx + 1)
+            .unwrap_or(0);
+        let word = &trimmed[word_start..];
+        return matches!(word, "forall" | "exists" | "choose" | "move");
+    }
+    false
+}
+
+fn strip_outer_parens(s: &str) -> &str {
+    let mut cur = s.trim();
+    loop {
+        if !(cur.starts_with('(') && cur.ends_with(')')) {
+            return cur;
+        }
+        let bytes = cur.as_bytes();
+        let mut depth = 0i32;
+        let mut wraps_all = true;
+        for (i, &b) in bytes.iter().enumerate() {
+            match b {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 && i + 1 < bytes.len() {
+                        wraps_all = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if wraps_all && depth == 0 {
+            cur = cur[1..cur.len() - 1].trim();
+        } else {
+            return cur;
+        }
+    }
+}
+
 fn split_top_level_commas(exprs: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -451,7 +512,11 @@ fn split_top_level_commas(exprs: &str) -> Vec<String> {
                     continue;
                 }
                 if depth == 0 {
-                    in_pipes = !in_pipes;
+                    if in_pipes {
+                        in_pipes = false;
+                    } else if can_open_binder_pipe(&cur) {
+                        in_pipes = true;
+                    }
                 }
                 cur.push(ch);
             }
@@ -481,8 +546,38 @@ fn split_top_level_commas(exprs: &str) -> Vec<String> {
     out
 }
 
+fn split_top_level_iff(clause: &str) -> Option<(String, String)> {
+    let trimmed = strip_outer_parens(clause);
+    if trimmed.starts_with("forall") || trimmed.starts_with("exists") {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i + 3 < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = (depth - 1).max(0),
+            b'<' if depth == 0
+                && bytes[i + 1] == b'='
+                && bytes[i + 2] == b'='
+                && bytes[i + 3] == b'>' =>
+            {
+                let lhs = trimmed[..i].trim().to_string();
+                let rhs = trimmed[i + 4..].trim().to_string();
+                if !lhs.is_empty() && !rhs.is_empty() {
+                    return Some((lhs, rhs));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 fn split_top_level_implies(clause: &str) -> Option<(String, String)> {
-    let trimmed = clause.trim();
+    let trimmed = strip_outer_parens(clause);
     if trimmed.starts_with("forall") || trimmed.starts_with("exists") || trimmed.contains("<==>") {
         return None;
     }
@@ -508,19 +603,20 @@ fn split_top_level_implies(clause: &str) -> Option<(String, String)> {
 }
 
 fn split_forall_implies(clause: &str) -> Option<(String, String, String)> {
-    let trimmed = clause.trim();
+    let trimmed = strip_outer_parens(clause);
     let rest = trimmed
         .strip_prefix("forall")?
         .trim_start()
         .strip_prefix('|')?;
     let end_pipe = rest.find('|')?;
     let binders = rest[..end_pipe].trim().to_string();
-    let body = rest[end_pipe + 1..].trim();
+    let body = strip_outer_parens(&rest[end_pipe + 1..]);
     let (lhs, rhs) = split_top_level_implies(body)?;
     Some((binders, lhs, rhs))
 }
 
 fn split_top_level_eq(clause: &str) -> Option<(String, String)> {
+    let clause = strip_outer_parens(clause);
     // Avoid splitting `<==>` or `==>` or `!=` or `<=` or `>=`
     if clause.contains("<==>") || clause.contains("==>") {
         return None;
@@ -554,4 +650,45 @@ fn split_top_level_eq(clause: &str) -> Option<(String, String)> {
         i += 1;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_top_level_commas_handles_bitwise_or_and_quantifier_binders() {
+        let clauses = split_top_level_commas(
+            "x | y == z, forall|a: int, b: int| a + b == b + a, p || q",
+        );
+        assert_eq!(
+            clauses,
+            vec![
+                "x | y == z",
+                "forall|a: int, b: int| a + b == b + a",
+                "p || q"
+            ]
+        );
+    }
+
+    #[test]
+    fn split_top_level_iff_ignores_quantified_and_parenthesized_inner_iff() {
+        assert_eq!(
+            split_top_level_iff("forall|x: int| (p(x) <==> q(x))"),
+            None
+        );
+        assert_eq!(
+            split_top_level_iff("(a && b) <==> (c || d)"),
+            Some(("(a && b)".to_string(), "(c || d)".to_string()))
+        );
+    }
+
+    #[test]
+    fn split_forall_implies_handles_parenthesized_body() {
+        let parsed = split_forall_implies("forall|i: int| (0 <= i < n ==> a[i] == b[i])")
+            .expect("should parse parenthesized forall implies");
+        assert_eq!(parsed.0, "i: int");
+        assert_eq!(parsed.1, "0 <= i < n");
+        assert_eq!(parsed.2, "a[i] == b[i]");
+    }
 }

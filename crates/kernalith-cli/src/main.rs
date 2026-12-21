@@ -363,6 +363,61 @@ fn check_tool(cmd: &str, args: &[&str]) -> (bool, String) {
     }
 }
 
+fn resolve_crate_root(manifest_path: &Path) -> Result<PathBuf> {
+    let manifest_parent = manifest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    manifest_parent
+        .canonicalize()
+        .with_context(|| format!("Failed to resolve crate root for {}", manifest_path.display()))
+}
+
+fn ensure_parent_dir(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    Ok(())
+}
+
+/// Builds a deterministic cache corpus from `Cargo.toml`, `Cargo.lock` (if present),
+/// and all sorted `.rs` files under `src/` and `tests/`.
+fn compute_kani_cache_corpus(crate_root: &Path) -> Result<String> {
+    let mut corpus = String::new();
+    for meta_file in ["Cargo.toml", "Cargo.lock"] {
+        let p = crate_root.join(meta_file);
+        if p.is_file() {
+            corpus.push_str(meta_file);
+            corpus.push('\0');
+            corpus.push_str(&fs::read_to_string(&p)?);
+            corpus.push('\0');
+        }
+    }
+    let mut rs_paths = Vec::new();
+    for subdir in ["src", "tests"] {
+        let dir = crate_root.join(subdir);
+        if dir.is_dir() {
+            for entry in walkdir::WalkDir::new(&dir).into_iter().filter_map(|e| e.ok()) {
+                let p = entry.path();
+                if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    rs_paths.push(p.to_path_buf());
+                }
+            }
+        }
+    }
+    rs_paths.sort();
+    for p in rs_paths {
+        let rel = p.strip_prefix(crate_root).unwrap_or(&p);
+        corpus.push_str(&rel.to_string_lossy());
+        corpus.push('\0');
+        corpus.push_str(&fs::read_to_string(&p)?);
+        corpus.push('\0');
+    }
+    Ok(corpus)
+}
+
 fn current_git_commit() -> Option<String> {
     let out = Command::new("git")
         .args(["rev-parse", "HEAD"])
@@ -480,11 +535,7 @@ fn cmd_gate(
                     word_counts: report.word_counts.clone(),
                     line_sha256: report.line_sha256.clone(),
                 };
-                if let Some(parent) = out_path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        fs::create_dir_all(parent)?;
-                    }
-                }
+                ensure_parent_dir(out_path)?;
                 fs::write(out_path, serde_json::to_string_pretty(&pin)?)?;
             }
         }
@@ -549,11 +600,15 @@ fn copy_crate_dir(src_dir: &Path, dst_dir: &Path) -> Result<()> {
         if name == "target" || name == ".git" || name == ".kernalith" {
             continue;
         }
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
         let src_path = entry.path();
         let dst_path = dst_dir.join(&name);
-        if src_path.is_dir() {
+        if file_type.is_dir() {
             copy_crate_dir(&src_path, &dst_path)?;
-        } else {
+        } else if file_type.is_file() {
             fs::copy(&src_path, &dst_path)?;
         }
     }
@@ -581,9 +636,14 @@ fn cmd_mutate(
                 let p = tmp.path().join(format!("verus_mut_{}.rs", m.id));
                 let _ = fs::write(&p, &m.mutated_source);
                 let rep = run_verus(&p, None, 15, None);
-                let (killed, duration_ms, status_str) = match rep {
-                    Ok(r) => (!r.verified, r.duration_ms, if r.verified { "SURVIVED" } else { "KILLED" }),
-                    Err(_) => (true, 0, "KILLED_ERR"),
+                let (killed, duration_ms, status_str, err_msg) = match rep {
+                    Ok(r) => (
+                        !r.verified,
+                        r.duration_ms,
+                        if r.verified { "SURVIVED" } else { "KILLED" },
+                        None,
+                    ),
+                    Err(e) => (false, 0, "EXEC_ERROR", Some(e.to_string())),
                 };
                 serde_json::json!({
                     "mutant_id": m.id,
@@ -592,6 +652,7 @@ fn cmd_mutate(
                     "killed": killed,
                     "verus_status": status_str,
                     "duration_ms": duration_ms,
+                    "error": err_msg,
                 })
             })
             .collect();
@@ -656,11 +717,7 @@ fn cmd_mutate(
         return Ok(());
     };
 
-    let manifest_parent = manifest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let crate_root = manifest_parent.canonicalize()?;
+    let crate_root = resolve_crate_root(manifest)?;
     let rel_file = file
         .canonicalize()?
         .strip_prefix(&crate_root)
@@ -709,7 +766,8 @@ fn cmd_mutate(
                     "mutant_id": m.id,
                     "category": m.category,
                     "mutation": m.description,
-                    "killed": true,
+                    "killed": false,
+                    "kani_status": "ExecError",
                     "error": e.to_string(),
                     "duration_ms": 0,
                 }),
@@ -763,6 +821,8 @@ fn cmd_mutate(
             mutants.len(),
             if gate_passed {
                 "GENUINE NON-VACUOUS PROOF"
+            } else if mutants.is_empty() {
+                "NO MUTANTS GENERATED"
             } else if killed == 0 {
                 "VACUOUS AI-SLOP DETECTED (0 MUTANTS KILLED!)"
             } else {
@@ -771,7 +831,7 @@ fn cmd_mutate(
         );
     }
 
-    if killed == 0 {
+    if killed == 0 && !mutants.is_empty() {
         std::process::exit(3);
     }
     Ok(())
@@ -784,10 +844,7 @@ fn cmd_verify(
     skip_prefilter: bool,
     json_out: bool,
 ) -> Result<()> {
-    let crate_root = manifest_path
-        .parent()
-        .context("Invalid manifest path")?
-        .canonicalize()?;
+    let crate_root = resolve_crate_root(manifest_path)?;
 
     if !skip_prefilter {
         let miri = run_miri_prefilter(manifest_path)?;
@@ -801,16 +858,7 @@ fn cmd_verify(
         }
     }
 
-    let mut corpus = String::new();
-    let src_dir = crate_root.join("src");
-    if src_dir.exists() {
-        for entry in walkdir::WalkDir::new(&src_dir).into_iter().filter_map(|e| e.ok()) {
-            let p = entry.path();
-            if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("rs") {
-                corpus.push_str(&fs::read_to_string(p)?);
-            }
-        }
-    }
+    let corpus = compute_kani_cache_corpus(&crate_root)?;
 
     let mut cache = ProofCache::open(&crate_root)?;
     let hash = ProofCache::compute_hash("kani", harness, &corpus, &["--concrete-playback=print"]);
@@ -903,6 +951,15 @@ fn cmd_verify_std(std_path: &Path, harness: &str, json_out: bool) -> Result<()> 
 }
 
 fn cmd_verify_verifast(file: &Path, json_out: bool) -> Result<()> {
+    let src = fs::read_to_string(file)
+        .with_context(|| format!("Failed to read {}", file.display()))?;
+    let gate = audit_source(&src, &GatePolicy::default())?;
+    if !gate.passed {
+        for v in &gate.violations {
+            eprintln!("[{}] fn `{}` -> {}", v.rule_id, v.function, v.message);
+        }
+        bail!("VeriFast Zero-Cheat AST Gate FAILED (blocked assume/axiom/escape hatch).");
+    }
     let report = run_verifast(file, &[])?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -999,19 +1056,28 @@ fn cmd_index_vstd(
 }
 
 fn extract_rust_code_block(text: &str) -> String {
-    if let Some(start) = text.find("```rust") {
-        let rest = &text[start + 7..];
-        if let Some(end) = rest.find("```") {
-            return rest[..end].trim().to_string();
+    let mut fallback: Option<String> = None;
+    let mut rest = text;
+    while let Some(open) = rest.find("```") {
+        let after_ticks = &rest[open + 3..];
+        let Some(nl) = after_ticks.find('\n') else {
+            break;
+        };
+        let lang = after_ticks[..nl].trim().to_ascii_lowercase();
+        let body_start = &after_ticks[nl + 1..];
+        let Some(close) = body_start.find("```") else {
+            break;
+        };
+        let block = body_start[..close].trim().to_string();
+        if matches!(lang.as_str(), "rust" | "rs" | "verus") {
+            return block;
         }
-    }
-    if let Some(start) = text.find("```") {
-        let rest = &text[start + 3..];
-        if let Some(end) = rest.find("```") {
-            return rest[..end].trim().to_string();
+        if fallback.is_none() && !block.is_empty() {
+            fallback = Some(block);
         }
+        rest = &body_start[close + 3..];
     }
-    text.trim().to_string()
+    fallback.unwrap_or_else(|| text.trim().to_string())
 }
 
 struct ProveOutcome {
@@ -1041,10 +1107,7 @@ fn run_prove_task(
         slice.reduction_percent
     );
 
-    let crate_root = manifest_path
-        .parent()
-        .context("Invalid manifest path")?
-        .canonicalize()?;
+    let crate_root = resolve_crate_root(manifest_path)?;
     let rel_file = file
         .canonicalize()?
         .strip_prefix(&crate_root)?
@@ -1147,7 +1210,7 @@ fn run_prove_task(
                     let _ = fs::write(mt.path().join(&rel_file), &m.mutated_source);
                     let killed = run_kani(&mt.path().join("Cargo.toml"), harness, &[])
                         .map(|r| r.status != KaniStatus::Verified)
-                        .unwrap_or(true);
+                        .unwrap_or(false);
                     (m.id, m.description.clone(), killed)
                 })
                 .collect();
@@ -1241,7 +1304,12 @@ fn cmd_bench(
     let mut outcomes = Vec::new();
     for f in fns {
         println!("\n============================================================");
-        let harness = format!("verify_{f}");
+        let sanitized_fn: String = f
+            .replace("::", "_")
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+            .collect();
+        let harness = format!("verify_{}", sanitized_fn.to_lowercase());
         match run_prove_task(file, f, manifest_path, &harness, max_iters) {
             Ok(out) => outcomes.push(out),
             Err(e) => {
@@ -1663,9 +1731,7 @@ fn cmd_prove_verus(
     let outcome = run_prove_verus_task(file, max_iters, rlimit, no_memory, &vstd_index)?;
     if let Some(code) = outcome.verified_code {
         if let Some(out_path) = out {
-            if let Some(parent) = out_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
+            ensure_parent_dir(out_path)?;
             fs::write(out_path, &code)?;
             println!("Wrote verified Verus proof to {}", out_path.display());
         }
@@ -1787,9 +1853,7 @@ fn cmd_bench_verus(
 
     println!("\n{md}");
     if let Some(rp) = report_out {
-        if let Some(parent) = rp.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        ensure_parent_dir(rp)?;
         fs::write(rp, &md)?;
         println!("Saved benchmark report to {}", rp.display());
     }
@@ -1827,11 +1891,7 @@ fn cmd_certify(opts: CertifyOpts<'_>) -> Result<()> {
     let gate = audit_source(&src, &GatePolicy::default())?;
     let payload = if let (Some(manifest), Some(harness_name)) = (manifest_path, harness) {
         let (_, kani_ver) = check_tool("cargo", &["kani", "--version"]);
-        let manifest_parent = manifest
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let crate_root = manifest_parent.canonicalize()?;
+        let crate_root = resolve_crate_root(manifest)?;
         let lock_sha = fs::read_to_string(crate_root.join("Cargo.lock"))
             .ok()
             .map(|s| sha256_hex(&s));
@@ -1857,16 +1917,23 @@ fn cmd_certify(opts: CertifyOpts<'_>) -> Result<()> {
                         let _ = fs::write(tmp.path().join(&rel_file), &m.mutated_source);
                         run_kani(&tmp.path().join("Cargo.toml"), harness_name, &[])
                             .map(|mr| mr.status != KaniStatus::Verified)
-                            .unwrap_or(true)
+                            .unwrap_or(false)
                     })
                     .collect();
                 killed = kill_flags.into_iter().filter(|b| *b).count();
             }
         }
 
+        let harness_short = harness_name.rsplit("::").next().unwrap_or(harness_name);
+        let target_short = target_fn
+            .map(|t| t.rsplit("::").next().unwrap_or(t))
+            .unwrap_or("");
         let harness_gate_passed = !gate.violations.iter().any(|v| {
             v.severity == kernalith_ast::Severity::Error
-                && (v.function == harness_name || v.function == target_fn.unwrap_or(""))
+                && (v.function == harness_name
+                    || v.function == harness_short
+                    || (!target_short.is_empty()
+                        && (v.function == target_fn.unwrap_or("") || v.function == target_short)))
         });
         let certified = harness_gate_passed
             && kani.status == KaniStatus::Verified
@@ -1921,9 +1988,7 @@ fn cmd_certify(opts: CertifyOpts<'_>) -> Result<()> {
         .unwrap_or_else(default_signing_key_path);
     let ok = payload["certified"].as_bool().unwrap_or(false);
 
-    if let Some(parent) = out_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    ensure_parent_dir(out_path)?;
 
     if dsse {
         let env = sign_dsse_in_toto(payload, &key_path)?;
@@ -2245,5 +2310,53 @@ fn main() -> Result<()> {
             cmd_verify_cert(&cert, file.as_deref(), pubkey.as_deref(), cli.json)
         }
         Commands::Mcp => mcp::run_mcp_stdio_server(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_rust_code_block_handles_rs_verus_and_multiple_fences() {
+        let md = "Reasoning:\n```text\nignore me\n```\nSolution:\n```rs\nfn ok() -> u32 { 1 }\n```\n";
+        assert_eq!(extract_rust_code_block(md), "fn ok() -> u32 { 1 }");
+
+        let verus_md = "```verus\nverus! { proof fn p() {} }\n```";
+        assert_eq!(
+            extract_rust_code_block(verus_md),
+            "verus! { proof fn p() {} }"
+        );
+    }
+
+    #[test]
+    fn resolve_crate_root_and_ensure_parent_dir_handle_bare_filenames() {
+        let root = resolve_crate_root(Path::new("Cargo.toml"))
+            .expect("bare Cargo.toml should resolve to current directory");
+        assert!(root.is_dir());
+        ensure_parent_dir(Path::new("bare_output.json"))
+            .expect("bare output filename should not fail with ENOENT");
+    }
+
+    #[test]
+    fn kani_cache_corpus_is_deterministic_and_sensitive_to_cargo_toml() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("src")).unwrap();
+        fs::write(tmp.path().join("Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
+        fs::write(tmp.path().join("src/a.rs"), "pub fn a() {}\n").unwrap();
+        fs::write(tmp.path().join("src/b.rs"), "pub fn b() {}\n").unwrap();
+
+        let c1 = compute_kani_cache_corpus(tmp.path()).unwrap();
+        let c2 = compute_kani_cache_corpus(tmp.path()).unwrap();
+        assert_eq!(c1, c2);
+        assert!(c1.contains("src/a.rs") && c1.contains("src/b.rs"));
+
+        fs::write(
+            tmp.path().join("Cargo.toml"),
+            "[package]\nname = \"a\"\n[features]\nfast = []\n",
+        )
+        .unwrap();
+        let c3 = compute_kani_cache_corpus(tmp.path()).unwrap();
+        assert_ne!(c1, c3, "Cargo.toml edits must invalidate Kani cache key");
     }
 }

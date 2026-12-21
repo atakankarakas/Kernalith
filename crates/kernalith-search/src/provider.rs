@@ -71,7 +71,8 @@ struct ChatChoice {
 
 #[derive(Deserialize)]
 struct ChatChoiceMessage {
-    content: String,
+    #[serde(default)]
+    content: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -180,10 +181,16 @@ impl LlmClient {
             req = req.bearer_auth(key);
         }
 
-        let resp: ChatCompletion = req
+        let http_resp = req
             .send()
-            .with_context(|| format!("Failed to reach LLM endpoint {endpoint}"))?
-            .error_for_status()?
+            .with_context(|| format!("Failed to reach LLM endpoint {endpoint}"))?;
+        let status = http_resp.status();
+        if !status.is_success() {
+            let err_body = http_resp.text().unwrap_or_default();
+            let snippet: String = err_body.chars().take(400).collect();
+            bail!("LLM endpoint {endpoint} returned HTTP {status}: {snippet}");
+        }
+        let resp: ChatCompletion = http_resp
             .json()
             .context("Failed to decode chat completion JSON")?;
 
@@ -191,7 +198,7 @@ impl LlmClient {
             .choices
             .into_iter()
             .next()
-            .map(|c| c.message.content)
+            .and_then(|c| c.message.content)
             .unwrap_or_default();
 
         let prompt_tokens = resp.usage.as_ref().and_then(|u| u.prompt_tokens).unwrap_or(0);
@@ -218,5 +225,23 @@ impl LlmClient {
             completion_tokens,
             estimated_cost_usd,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_completion_deserializes_null_content_gracefully() {
+        let raw = r#"{"choices":[{"message":{"content":null}}],"usage":{"prompt_tokens":10,"completion_tokens":0}}"#;
+        let parsed: ChatCompletion = serde_json::from_str(raw).expect("valid JSON");
+        let content = parsed
+            .choices
+            .into_iter()
+            .next()
+            .and_then(|c| c.message.content)
+            .unwrap_or_default();
+        assert!(content.is_empty());
     }
 }

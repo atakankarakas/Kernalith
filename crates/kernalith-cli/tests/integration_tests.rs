@@ -562,3 +562,28 @@ fn mcp_stdio_exercises_v3_tools_and_verifast_dir_gate() {
     assert_eq!(gate_payload["rs_files_audited"], 1);
     assert_eq!(gate_payload["word_counts"]["lem"], 1);
 }
+
+#[test]
+fn cli_verify_verifast_blocks_cheating_source_before_spawning_verifast() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bad_file = tmp.path().join("bad_vf.rs");
+    std::fs::write(
+        &bad_file,
+        "pub fn cheat() {\n    //@ assume(false);\n}\n",
+    )
+    .unwrap();
+
+    let out = Command::new(kernalith_bin())
+        .args(["verify-verifast", bad_file.to_str().unwrap()])
+        .output()
+        .expect("run verify-verifast");
+    assert!(
+        !out.status.success(),
+        "verify-verifast must reject cheating source"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("VeriFast Zero-Cheat AST Gate FAILED"),
+        "expected Zero-Cheat Gate rejection, got stderr: {stderr}"
+    );
+}

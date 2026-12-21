@@ -148,10 +148,34 @@ pub(crate) fn run_cmd_with_timeout(
     Ok((status_opt, stdout, stderr, duration_ms))
 }
 
+/// Rejects VeriFast CLI flags that weaken soundness or bypass the Zero-Cheat Gate.
+fn validate_verifast_extra_args(extra_args: &[&str]) -> Result<()> {
+    const FORBIDDEN_FLAGS: &[&str] = &[
+        "allow_assume",
+        "ignore_ref_creation",
+        "allow_should_fail",
+        "skip_specex",
+        "disable_overflow_check",
+        "assume_correct",
+    ];
+    for arg in extra_args {
+        let norm = arg.trim().trim_start_matches('-').to_lowercase();
+        for forbidden in FORBIDDEN_FLAGS {
+            if norm == *forbidden || norm.starts_with(&format!("{forbidden}=")) {
+                anyhow::bail!(
+                    "Blocked forbidden VeriFast escape-hatch CLI flag `{arg}` (Zero-Cheat Gate)"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Runs **VeriFast for Rust** (`verifast`, approved `verify-rust-std` separation-logic backend
 /// for unbounded generic `T`, `BTreeMap`, `LinkedList`, `Rc`, `Arc`, `Vec`, `core::iter`) with
 /// hard wall-clock timeout and process-group teardown.
 pub fn run_verifast(target_rs: &Path, extra_args: &[&str]) -> Result<ExternalBackendReport> {
+    validate_verifast_extra_args(extra_args)?;
     let timeout_secs: u64 = std::env::var("KERNALITH_VERIFAST_TIMEOUT_SECS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -752,5 +776,23 @@ pub unsafe fn real_unsafe() {
         cmd.arg("10");
         let (status, _out, _err, _ms) = run_cmd_with_timeout(&mut cmd, 1, "run sleep").unwrap();
         assert!(status.is_none(), "expected timeout termination");
+    }
+
+    #[test]
+    fn run_verifast_rejects_escape_hatch_flags() {
+        for flag in [
+            "-allow_assume",
+            "--ignore_ref_creation",
+            "-allow_should_fail",
+            "-disable_overflow_check",
+        ] {
+            let err = run_verifast(Path::new("nonexistent.rs"), &[flag])
+                .expect_err("escape hatch flag must be rejected");
+            assert!(
+                err.to_string().contains("Zero-Cheat Gate"),
+                "unexpected error for {flag}: {err}"
+            );
+        }
+        assert!(validate_verifast_extra_args(&["-prover", "z3v4.5", "-I", "specs"]).is_ok());
     }
 }
