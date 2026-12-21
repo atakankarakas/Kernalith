@@ -8,8 +8,8 @@ Live survey conducted on **2026-12-21** against `model-checking/verify-rust-std`
 
 | PR | Target | Reward | Status & CI (2026-12-21) | Primary Rivals |
 |---|---|---:|---|---|
-| `#837` | Ch16 (`core::iter::adapters`) | \$10,000 | `MERGEABLE`, `REVIEW_REQUIRED`, 21/21 pass (0 fail), 36/36 negative | `#807` (`EmreKaplaner`, Kani-only 24/25, bounded); `#602` (`MavenRain`, `CONFLICTING`, dead since Nov 3) |
-| `#836` | Ch18 (`core::slice::iter`) | \$10,000 | `MERGEABLE`, `REVIEW_REQUIRED`, 21/21 pass (0 fail), 29/29 negative | `#845` (`tonygair`, partial 70/84 VeriFast); `#744` (`v3risec`, CI `partition 3` FAILED) |
+| `#836` | Ch18 (`core::slice::iter`) | \$10,000 | `MERGEABLE`, `REVIEW_REQUIRED`, 21/21 pass (0 fail), 29/29 negative | `#845` (`tonygair`, partial 70/84 VeriFast); `#744` (`v3risec`, CI `partition 3` FAILED); `#651` (`MavenRain`, bounded Kani, `CHANGES_REQUESTED`) |
+| `#837` | Ch16 (`core::iter::adapters`) | \$10,000 | `MERGEABLE`, `REVIEW_REQUIRED`, 21/21 pass (0 fail), 36/36 negative | `#632` (`v3risec`, 24/25 Kani + 1 VeriFast, 21/21 pass, `CHANGES_REQUESTED`); `#549` (`kasimte`, Kani, still blocked on `kani#4993`); `#807` (`EmreKaplaner`, Kani-only 24/25); `#602` (`MavenRain`, `CONFLICTING`) |
 | `#842` | Ch4 (`alloc::collections::btree::node`) | \$10,000 | `MERGEABLE`, `REVIEW_REQUIRED`, 21/21 pass (0 fail), 26/26 negative | `#684` (`v3risec`, also patched VeriFast with 2 translator `#assume(false)`, 21/21 pass, `CHANGES_REQUESTED`); `#844` (`tonygair`, partial 24/34); `#838` (`ZakirG`, Kani) |
 | `#840` | Ch17 (`core::slice` + `rotate.rs`) | \$10,000 | `MERGEABLE`, `REVIEW_REQUIRED`, 21/21 pass (0 fail, synced post-`#797`), 44/44 negative | `#742` (`paulocsanz`, `Accepted Solution`, `CHANGES_REQUESTED`, `CONFLICTING`, only 17/37 real bodies); `#839` (`ZakirG`, Kani) |
 | `#833` | Anti-vacuity `kani::cover!` probes | Maintenance | `MERGEABLE`, `APPROVED` (`feliperodri`), awaiting 2nd approval | None (do not push commits) |
@@ -18,7 +18,7 @@ Live survey conducted on **2026-12-21** against `model-checking/verify-rust-std`
 
 | Challenge | Reward | Live Leader / Status | Stock-Tool Hedge Opportunity? |
 |---|---:|---|---|
-| **Ch26 (`alloc::rc`: `Rc`, `Weak`, `UniqueRc`)** | **\$10,000** | `#868` (`svenco31415`, Kani-only, 0 CI runs yet, opened Dec 21); `#661` (`kasimte`, `CONFLICTING`, dead since Oct 11). **Zero VeriFast PRs.** | **Best hedge target.** Ch26 requires ruling out "mutating immutable bytes" (`#733` blocks Kani-only solutions without aliasing proofs), while allowing primitive `T` and std allocators. Stock VeriFast 26.10 + Kani for 1 `dyn Any` downcast mirrors `#817` (`Arc`) with zero custom VeriFast patches. |
+| **Ch26 (`alloc::rc`: `Rc`, `Weak`, `UniqueRc`)** | **\$10,000** | **`#582` (`v3risec`) is ALREADY `APPROVED` by `feliperodri` (2026-11-02) + labeled `Accepted Solution` + `MERGEABLE`** (waiting on `#733` ruling); `#868` (`svenco31415`) opened Dec 21; `#661` (`kasimte`, `CONFLICTING`). | **Do NOT target.** Already `APPROVED` + `Accepted Solution` (`#582`). |
 | **Ch2 (`core::intrinsics`)** | \$10,000 | `#649` already merged; `feliperodri` finishing `#775` (`-Z uninit-checks`) and `#777` (`-Z valid-value-checks`). | Closed in practice. |
 | **Ch29 (`alloc::boxed`)** | \$15,000 | `#669` (`kasimte`) already reviewed by `feliperodri` as strong (`9/9` unsafe, `46/46` safe) after `kani#4778` landed; currently `CONFLICTING`. | Low margin unless `#669` is abandoned. |
 | **Ch10 (`alloc::string::String`)** | \$10,000 | `#725` (`v3risec`) reworked Nov 26 using stock VeriFast 26.10 + Kani (21/21 pass); `#702` (`Talha-Dmr`, patched Kani). | Crowded with a passing stock VeriFast PR (`#725`). |
