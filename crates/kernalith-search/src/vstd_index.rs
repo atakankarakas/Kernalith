@@ -185,10 +185,16 @@ impl VstdIndex {
 
     pub fn save(&self, cache_path: &Path) -> Result<()> {
         if let Some(parent) = cache_path.parent() {
-            fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
         }
         let json = serde_json::to_string(&self.lemmas)?;
-        fs::write(cache_path, json).with_context(|| format!("Write {}", cache_path.display()))?;
+        let tmp_path = cache_path.with_extension(format!("json.tmp.{}", std::process::id()));
+        fs::write(&tmp_path, json)
+            .with_context(|| format!("Write temp index {}", tmp_path.display()))?;
+        fs::rename(&tmp_path, cache_path)
+            .with_context(|| format!("Atomically persist {}", cache_path.display()))?;
         Ok(())
     }
 
@@ -362,65 +368,103 @@ fn tokenize_for_bm25(text: &str) -> HashMap<String, usize> {
     counts
 }
 
-/// Extracts `lemma`, `pred`, and `fix` declarations from a VeriFast `.rsspec` file.
+fn strip_rsspec_line_prefix(raw: &str) -> &str {
+    let s = raw.trim();
+    let s = s.strip_prefix("/*@").unwrap_or(s).trim_start();
+    let s = s.strip_prefix("//@").unwrap_or(s).trim_start();
+    let s = s.strip_suffix("@*/").unwrap_or(s).trim_end();
+    s.strip_prefix("pub ").unwrap_or(s).trim_start()
+}
+
+fn rsspec_decl_kind(line: &str) -> Option<(&'static str, bool)> {
+    if line.starts_with("lem_auto ") || line.starts_with("lem_auto<") {
+        Some(("lem", true))
+    } else if line.starts_with("lem ") || line.starts_with("lem<") {
+        Some(("lem", false))
+    } else if line.starts_with("lemma_auto ") || line.starts_with("lemma_auto<") {
+        Some(("lemma", true))
+    } else if line.starts_with("lemma ") || line.starts_with("lemma<") {
+        Some(("lemma", false))
+    } else if line.starts_with("pred_ctor ") {
+        Some(("pred_ctor", false))
+    } else if line.starts_with("pred ") || line.starts_with("pred<") {
+        Some(("pred", false))
+    } else if line.starts_with("fix ") {
+        Some(("fix", false))
+    } else {
+        None
+    }
+}
+
+/// Extracts Rust VeriFast (`lem`, `lem_auto`, `pred`, `pred_ctor`, `fix`) and C/Java VeriFast
+/// (`lemma`, `lemma_auto`) declarations and their `req` / `ens` clauses from `.rsspec` files.
 pub fn parse_verifast_rsspec(source: &str, module_path: &str) -> Vec<VstdLemma> {
     let mut out = Vec::new();
     let lines: Vec<&str> = source.lines().collect();
     let mut i = 0usize;
     while i < lines.len() {
-        let trimmed = lines[i].trim();
-        let kind_prefix = if trimmed.starts_with("lemma ") || trimmed.starts_with("lemma_auto ") {
-            Some("lemma")
-        } else if trimmed.starts_with("pred ") {
-            Some("pred")
-        } else if trimmed.starts_with("fix ") {
-            Some("fix")
-        } else {
-            None
-        };
-        if let Some(kind) = kind_prefix {
-            let mut decl = trimmed.to_string();
-            let mut j = i + 1;
-            while j < lines.len() && j < i + 8 && !decl.contains(';') && !decl.contains('{') {
-                decl.push(' ');
-                decl.push_str(lines[j].trim());
-                j += 1;
-            }
-            let after_kw = decl
-                .split_whitespace()
-                .nth(1)
-                .unwrap_or("")
-                .split(['(', '<', ';', '{'])
-                .next()
-                .unwrap_or("")
-                .to_string();
-            if !after_kw.is_empty() {
-                let req = decl
-                    .find("req ")
-                    .map(|p| {
-                        let rest = &decl[p + 4..];
-                        rest.split(';').next().unwrap_or(rest).trim().to_string()
-                    });
-                let ens = decl
-                    .find("ens ")
-                    .map(|p| {
-                        let rest = &decl[p + 4..];
-                        rest.split(';').next().unwrap_or(rest).trim().to_string()
-                    });
-                out.push(VstdLemma {
-                    module_path: module_path.to_string(),
-                    name: after_kw,
-                    impl_type: Some(format!("verifast_{kind}")),
-                    is_broadcast: trimmed.starts_with("lemma_auto "),
-                    signature: decl.chars().take(180).collect(),
-                    requires: req,
-                    ensures: ens,
-                });
-            }
-            i = j;
+        let cleaned = strip_rsspec_line_prefix(lines[i]);
+        let Some((kind, is_auto)) = rsspec_decl_kind(cleaned) else {
+            i += 1;
             continue;
+        };
+
+        let mut decl = cleaned.to_string();
+        let mut j = i + 1;
+        while j < lines.len() && j < i + 16 {
+            let next_raw = lines[j].trim();
+            if next_raw.is_empty() || next_raw == "@*/" || next_raw == "{" {
+                break;
+            }
+            let next_clean = strip_rsspec_line_prefix(next_raw);
+            if next_clean.is_empty() || rsspec_decl_kind(next_clean).is_some() {
+                break;
+            }
+            // In Rust VeriFast `.rsspec`, `lem foo(...);` ends line 1 with `;` and puts
+            // `req ...;` / `ens ...;` on the following lines. Keep reading those contract clauses.
+            let is_contract_continuation = next_clean.starts_with("req ")
+                || next_clean.starts_with("ens ")
+                || next_clean.starts_with("on_unwind_ens ")
+                || (!decl.contains(';') && !decl.contains('{'));
+            if !is_contract_continuation {
+                break;
+            }
+            decl.push(' ');
+            decl.push_str(next_clean);
+            j += 1;
+            if next_raw.ends_with("@*/") || next_clean.contains('{') {
+                break;
+            }
         }
-        i += 1;
+
+        let after_kw = decl
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or("")
+            .split(['(', '<', ';', '{'])
+            .next()
+            .unwrap_or("")
+            .to_string();
+        if !after_kw.is_empty() {
+            let req = decl.find("req ").map(|p| {
+                let rest = &decl[p + 4..];
+                rest.split(';').next().unwrap_or(rest).trim().to_string()
+            });
+            let ens = decl.find("ens ").map(|p| {
+                let rest = &decl[p + 4..];
+                rest.split(';').next().unwrap_or(rest).trim().to_string()
+            });
+            out.push(VstdLemma {
+                module_path: module_path.to_string(),
+                name: after_kw,
+                impl_type: Some(format!("verifast_{kind}")),
+                is_broadcast: is_auto,
+                signature: decl.chars().take(180).collect(),
+                requires: req,
+                ensures: ens,
+            });
+        }
+        i = j;
     }
     out
 }
@@ -436,12 +480,29 @@ lemma_auto points_to_limits<T>(p: *T)
     req [?f]p |-> ?v;
     ens [f]p |-> v &*& p as usize + std::mem::size_of::<T>() <= usize::MAX;
 pred slice_own<T>(p: *T, n: usize; vs: list<T>);
+
+/*@
+lem array_type_size_bound<T, const N: usize>();
+    req true;
+    ens N * std::mem::size_of::<T>() <= isize::MAX;
+lem_auto ptr_limits<T>(p: *T);
+    req true;
+    ens p as usize <= usize::MAX;
+@*/
 "#;
         let parsed = parse_verifast_rsspec(rsspec, "verifast::std::ptr");
-        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed.len(), 4, "parsed: {parsed:?}");
         assert!(parsed[0].is_broadcast);
         assert_eq!(parsed[0].name, "points_to_limits");
         assert_eq!(parsed[1].name, "slice_own");
+        assert_eq!(parsed[2].name, "array_type_size_bound");
+        assert!(!parsed[2].is_broadcast);
+        assert_eq!(
+            parsed[2].ensures.as_deref(),
+            Some("N * std::mem::size_of::<T>() <= isize::MAX")
+        );
+        assert_eq!(parsed[3].name, "ptr_limits");
+        assert!(parsed[3].is_broadcast);
     }
 
     #[test]

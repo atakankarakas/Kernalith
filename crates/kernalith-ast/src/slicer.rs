@@ -658,59 +658,7 @@ pub fn build_repo_map(
         let mut refs: BTreeSet<String> = BTreeSet::new();
 
         if let Ok(parsed) = crate::parse_rust_lenient(&src, "parse file for repo map") {
-            for item in &parsed.items {
-                match item {
-                    Item::Struct(s) => {
-                        let n = s.ident.to_string();
-                        let mut c = RefCollector::default();
-                        c.visit_item_struct(s);
-                        refs.extend(c.idents);
-                        defs.push(("struct".into(), n.clone(), format!("struct {n}")));
-                    }
-                    Item::Enum(e) => {
-                        let n = e.ident.to_string();
-                        let mut c = RefCollector::default();
-                        c.visit_item_enum(e);
-                        refs.extend(c.idents);
-                        defs.push(("enum".into(), n.clone(), format!("enum {n}")));
-                    }
-                    Item::Trait(tr) => {
-                        let n = tr.ident.to_string();
-                        let mut c = RefCollector::default();
-                        c.visit_item_trait(tr);
-                        refs.extend(c.idents);
-                        defs.push(("trait".into(), n.clone(), format!("trait {n}")));
-                    }
-                    Item::Fn(f) => {
-                        let n = f.sig.ident.to_string();
-                        let sig = f.sig.to_token_stream().to_string();
-                        let mut c = RefCollector::default();
-                        c.visit_item_fn(f);
-                        refs.extend(c.idents);
-                        defs.push(("fn".into(), n, compact_sig(&sig)));
-                    }
-                    Item::Impl(imp) => {
-                        let self_ty = impl_self_type_name(imp);
-                        for m in &imp.items {
-                            if let ImplItem::Fn(mf) = m {
-                                let m_name = mf.sig.ident.to_string();
-                                let sig = mf.sig.to_token_stream().to_string();
-                                refs.extend(collect_refs(m));
-                                defs.push((
-                                    "method".into(),
-                                    m_name,
-                                    format!("{self_ty}::{}", compact_sig(&sig)),
-                                ));
-                            }
-                        }
-                    }
-                    Item::Type(t) => {
-                        let n = t.ident.to_string();
-                        defs.push(("type".into(), n.clone(), format!("type {n}")));
-                    }
-                    _ => {}
-                }
-            }
+            collect_repo_map_items(&parsed.items, &mut defs, &mut refs);
         }
         if src.contains("verus!") {
             if let Ok(vfns) = crate::verus_ast::extract_verus_functions(&src) {
@@ -859,10 +807,90 @@ pub fn build_repo_map(
     })
 }
 
+fn is_cfg_test_attr(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|a| {
+        let s = a.to_token_stream().to_string().replace(' ', "");
+        s.contains("cfg(test)")
+    })
+}
+
+fn collect_repo_map_items(
+    items: &[Item],
+    defs: &mut Vec<(String, String, String)>,
+    refs: &mut BTreeSet<String>,
+) {
+    for item in items {
+        match item {
+            Item::Struct(s) => {
+                let n = s.ident.to_string();
+                let mut c = RefCollector::default();
+                c.visit_item_struct(s);
+                refs.extend(c.idents);
+                defs.push(("struct".into(), n.clone(), format!("struct {n}")));
+            }
+            Item::Enum(e) => {
+                let n = e.ident.to_string();
+                let mut c = RefCollector::default();
+                c.visit_item_enum(e);
+                refs.extend(c.idents);
+                defs.push(("enum".into(), n.clone(), format!("enum {n}")));
+            }
+            Item::Trait(tr) => {
+                let n = tr.ident.to_string();
+                let mut c = RefCollector::default();
+                c.visit_item_trait(tr);
+                refs.extend(c.idents);
+                defs.push(("trait".into(), n.clone(), format!("trait {n}")));
+            }
+            Item::Fn(f) => {
+                let n = f.sig.ident.to_string();
+                let sig = f.sig.to_token_stream().to_string();
+                let mut c = RefCollector::default();
+                c.visit_item_fn(f);
+                refs.extend(c.idents);
+                defs.push(("fn".into(), n, compact_sig(&sig)));
+            }
+            Item::Impl(imp) => {
+                let self_ty = impl_self_type_name(imp);
+                for m in &imp.items {
+                    if let ImplItem::Fn(mf) = m {
+                        let m_name = mf.sig.ident.to_string();
+                        let sig = mf.sig.to_token_stream().to_string();
+                        refs.extend(collect_refs(m));
+                        defs.push((
+                            "method".into(),
+                            m_name,
+                            format!("{self_ty}::{}", compact_sig(&sig)),
+                        ));
+                    }
+                }
+            }
+            Item::Type(t) => {
+                let n = t.ident.to_string();
+                defs.push(("type".into(), n.clone(), format!("type {n}")));
+            }
+            Item::Const(c_item) => {
+                let n = c_item.ident.to_string();
+                let mut c = RefCollector::default();
+                c.visit_item_const(c_item);
+                refs.extend(c.idents);
+                defs.push(("const".into(), n.clone(), format!("const {n}")));
+            }
+            Item::Mod(md) if !is_cfg_test_attr(&md.attrs) => {
+                if let Some((_, sub_items)) = &md.content {
+                    collect_repo_map_items(sub_items, defs, refs);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn compact_sig(sig: &str) -> String {
     let single = sig.split_whitespace().collect::<Vec<_>>().join(" ");
-    if single.len() > 110 {
-        format!("{}...", &single[..107])
+    if single.chars().count() > 110 {
+        let prefix: String = single.chars().take(107).collect();
+        format!("{prefix}...")
     } else {
         single
     }
@@ -974,5 +1002,38 @@ impl<T: ZeroablePrimitive> NonZero<T> {
             map.ranked_files
         );
         assert!(map.map_text.contains("struct CoreState"));
+    }
+
+    #[test]
+    fn repo_map_indexes_inline_mods_and_handles_utf8_signatures() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            src.join("nested.rs"),
+            r#"
+pub mod engine {
+    pub const MAX_SLOTS: usize = 64;
+    pub struct InnerEngine { pub id: u64 }
+}
+#[cfg(test)]
+mod tests {
+    pub struct TestOnlyNoise { pub x: u8 }
+}
+"#,
+        )
+        .unwrap();
+
+        let map = build_repo_map(tmp.path(), 10, 4096).expect("repo map succeeds");
+        assert!(map.map_text.contains("struct InnerEngine"));
+        assert!(map.map_text.contains("const MAX_SLOTS"));
+        assert!(!map.map_text.contains("TestOnlyNoise"));
+
+        let med_utf8 = format!("fn f_{}()", "ğ".repeat(80));
+        assert_eq!(compact_sig(&med_utf8), med_utf8);
+        let long_utf8 = format!("fn f_{}()", "ğ".repeat(120));
+        let compacted = compact_sig(&long_utf8);
+        assert!(compacted.ends_with("..."));
+        assert_eq!(compacted.chars().count(), 110);
     }
 }
