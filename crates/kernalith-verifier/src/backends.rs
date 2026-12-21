@@ -156,10 +156,14 @@ fn validate_verifast_extra_args(extra_args: &[&str]) -> Result<()> {
     const FORBIDDEN_FLAGS: &[&str] = &[
         "allow_assume",
         "ignore_ref_creation",
+        "allow_ignore_ref_creation",
         "allow_should_fail",
         "skip_specex",
         "disable_overflow_check",
         "assume_correct",
+        "assume_no_provenance",
+        "assume_no_subobject_provenance",
+        "read_options_from_source_file",
     ];
     for arg in extra_args {
         let norm = arg.trim().trim_start_matches('-').to_lowercase();

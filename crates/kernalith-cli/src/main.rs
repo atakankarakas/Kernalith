@@ -402,6 +402,17 @@ fn path_with_cargo() -> String {
     format!("{extra}:{current}")
 }
 
+fn check_binary_on_path(bin: &str) -> (bool, String) {
+    let path_var = path_with_cargo();
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(bin);
+        if candidate.is_file() {
+            return (true, candidate.display().to_string());
+        }
+    }
+    (false, "not installed".to_string())
+}
+
 fn check_tool(cmd: &str, args: &[&str]) -> (bool, String) {
     match Command::new(cmd)
         .env("PATH", path_with_cargo())
@@ -499,8 +510,8 @@ fn cmd_doctor(json_out: bool) -> Result<()> {
         ("z3", check_tool("z3", &["--version"])),
         ("cvc5", check_tool("cvc5", &["--version"])),
         ("miri", check_tool("cargo", &["+nightly", "miri", "--version"])),
-        ("verifast", check_tool("verifast", &["-version"])),
-        ("ref-chk", check_tool("refinement-checker", &["--version"])),
+        ("verifast", check_tool("verifast", &["-help"])),
+        ("ref-chk", check_binary_on_path("refinement-checker")),
         ("esbmc", check_tool("esbmc", &["--version"])),
         ("kmir", check_tool("kmir", &["--version"])),
         ("flux", check_tool("cargo", &["flux", "--version"])),

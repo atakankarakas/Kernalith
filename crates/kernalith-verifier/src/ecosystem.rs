@@ -67,7 +67,7 @@ pub fn builtin_ecosystem_catalog() -> &'static [EcosystemRepo] {
             kernalith_integration: "verify-verifast, refinement-check, gate dir pinning (KRN-201..210), bundled official .rsspec BM25 index",
             install_hint: "Download VeriFast 26.10 release or build from source on Linux x86_64",
             probe_cmd: Some("verifast"),
-            probe_args: &["-version"],
+            probe_args: &["-help"],
         },
         EcosystemRepo {
             id: "esbmc",
